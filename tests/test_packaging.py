@@ -28,6 +28,16 @@ def _build_client() -> ModuleType:
     return module
 
 
+def _exe_entry() -> ModuleType:
+    path = SCRIPTS / "exe_entry.py"
+    spec = importlib.util.spec_from_file_location("exe_entry", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["exe_entry"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_build_help_exposes_no_client_runtime_flags() -> None:
     result = subprocess.run(
         [sys.executable, str(SCRIPTS / "build_client.py"), "--help"],
@@ -102,11 +112,42 @@ def test_spec_embeds_only_html_and_existing_files() -> None:
     assert "manifest.json" not in text
     assert "index.html" in text
     assert "console=False" in text
+    assert "disable_windowed_traceback=True" in text
     assert "upx=False" in text
     assert "s3-download-client" in text
     assert "pathex=" in text
     for name in ("scripts/exe_entry.py", "src/s3_glacier_restore/ui/index.html"):
         assert (ROOT / name).is_file(), name
+
+
+def test_exe_entry_guard_turns_unexpected_errors_into_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _exe_entry()
+    printed: list[bool] = []
+    monkeypatch.setattr(module.traceback, "print_exc", lambda: printed.append(True))
+
+    def boom() -> int:
+        raise RuntimeError("falha inesperada")
+
+    monkeypatch.setattr("s3_glacier_restore.ui.entry.main", boom)
+
+    assert module.guarded_run() == 1
+    assert printed == [True]
+
+
+def test_exe_entry_guard_keeps_system_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _exe_entry()
+
+    def exit_now() -> int:
+        raise SystemExit(3)
+
+    monkeypatch.setattr("s3_glacier_restore.ui.entry.main", exit_now)
+
+    with pytest.raises(SystemExit) as exc:
+        module.guarded_run()
+
+    assert exc.value.code == 3
 
 
 def test_frozen_resource_path_points_into_bundle(monkeypatch: pytest.MonkeyPatch) -> None:

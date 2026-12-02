@@ -220,6 +220,9 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             return
+        except default_runner.SpawnError as exc:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
+            return
         except Exception:
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "erro interno"}

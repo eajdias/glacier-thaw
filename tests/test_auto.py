@@ -220,6 +220,44 @@ def test_options_from_uri_args_infers_label(tmp_path) -> None:
     assert opts.dst_prefix == "1234-5678-90/"
 
 
+def test_cmd_batch_accepts_bare_base_bucket(monkeypatch, tmp_path) -> None:
+    from s3_glacier_restore import auto
+    from s3_glacier_restore.cli import build_parser
+
+    args = build_parser().parse_args(
+        [
+            "batch",
+            "1234-5678-90",
+            "1234-5678-91",
+            "--src",
+            "s3://src-bkt/",
+            "--dst",
+            "s3://dst-bkt/",
+            "--state-dir",
+            str(tmp_path / "state"),
+            "--handoff-dir",
+            str(tmp_path / "handoff"),
+            "--log-dir",
+            str(tmp_path / "logs"),
+            "--report-dir",
+            str(tmp_path / "reports"),
+        ]
+    )
+    captured: dict[str, object] = {}
+
+    def fake_run_batch(targets, base, max_parallel=2, runner=None):
+        captured["targets"] = targets
+        return 0
+
+    monkeypatch.setattr(auto, "run_batch", fake_run_batch)
+
+    assert auto.cmd_batch(args) == 0
+    targets = captured["targets"]
+    assert [target.serial for target in targets] == ["1234-5678-90", "1234-5678-91"]
+    assert all(target.src_bucket == "src-bkt" for target in targets)
+    assert all(target.src_prefix == f"{target.serial}/" for target in targets)
+
+
 def test_run_batch_accepts_uri_pairs(tmp_path) -> None:
     seen: list[AutoOptions] = []
 

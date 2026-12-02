@@ -12,6 +12,7 @@ from s3_glacier_restore.audit import AuditLogger
 from s3_glacier_restore.aws_factory import build_session
 from s3_glacier_restore.cli import (
     EXIT_BLOCKED,
+    EXIT_ERROR,
     EXIT_OK,
     _setup,
     build_parser,
@@ -130,6 +131,41 @@ def test_setup_blocks_when_buckets_missing(
     assert "S3_RESTORE_SRC_BUCKET" in capsys.readouterr().err
 
 
+def test_setup_blocks_unknown_profile_without_traceback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("S3_RESTORE_SRC_BUCKET", "src-test")
+    monkeypatch.setenv("S3_RESTORE_DST_BUCKET", "dst-test")
+    args = build_parser().parse_args(
+        [
+            "plan",
+            "--serial",
+            "1234-5678-90",
+            "--profile",
+            "perfil-inexistente",
+            "--log-dir",
+            str(tmp_path / "logs"),
+            "--report-dir",
+            str(tmp_path / "reports"),
+        ]
+    )
+
+    from botocore.exceptions import ProfileNotFound
+
+    def fake_build_session(profile: str, region: str) -> object:
+        raise ProfileNotFound(profile=profile)
+
+    monkeypatch.setattr("s3_glacier_restore.cli.build_session", fake_build_session)
+
+    with pytest.raises(SystemExit) as exc:
+        _setup(args)
+
+    captured = capsys.readouterr()
+    assert exc.value.code == EXIT_ERROR
+    assert "ProfileNotFound" in captured.err
+    assert "Traceback" not in captured.err
+
+
 def test_setup_honors_explicit_run_id(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setenv("S3_RESTORE_SRC_BUCKET", "src-test")
     monkeypatch.setenv("S3_RESTORE_DST_BUCKET", "dst-test")
@@ -202,6 +238,27 @@ def test_cli_parses_download() -> None:
     assert args.cmd == "download"
     assert args.key == ["1/a.png", "1/b.png"]
     assert args.dest == "./out"
+
+
+def test_cli_parses_batch_targets_from_admin_panel() -> None:
+    args = build_parser().parse_args(
+        [
+            "batch",
+            "1234-5678-90",
+            "s3://origem/a/=s3://destino/a/",
+            "--src",
+            "s3://origem/",
+            "--dst",
+            "s3://destino/",
+            "--profile",
+            "verificar",
+            "--max-list",
+            "700000",
+        ]
+    )
+    assert args.cmd == "batch"
+    assert args.serials == ["1234-5678-90", "s3://origem/a/=s3://destino/a/"]
+    assert args.profile == "verificar"
 
 
 def test_cli_requires_serial_or_uris() -> None:

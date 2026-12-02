@@ -545,7 +545,18 @@
         <label for="admin-label">Etiqueta (opcional)</label>
         <input type="text" id="admin-label" autocomplete="off" spellcheck="false" placeholder="inferida do prefixo">
       </div>
+      <div class="field">
+        <label for="admin-profile">Perfil AWS</label>
+        <input type="text" id="admin-profile" autocomplete="off" spellcheck="false" placeholder="default">
+      </div>
     </div>
+    <div class="fields">
+      <div class="field">
+        <label for="admin-batch-targets">Alvos do batch</label>
+        <input type="text" id="admin-batch-targets" autocomplete="off" spellcheck="false" aria-describedby="admin-batch-help" placeholder="1234-5678-90 1234-5678-91">
+      </div>
+    </div>
+    <p id="admin-batch-help" class="hint">Somente para <code>batch</code>: etiquetas ou pares <code>SRC=DST</code> separados por espaço.</p>
     <div class="fields">
       <div class="field">
         <label for="admin-extra">Argumentos extras</label>
@@ -842,12 +853,26 @@ async function runAdminCommand(command) {
   const src = $("admin-src").value.trim();
   const dst = $("admin-dst").value.trim();
   const label = $("admin-label").value.trim();
-  if (!src || !dst) {
+  const profile = $("admin-profile").value.trim();
+  const batchTargets = $("admin-batch-targets").value.trim().split(/[\s,]+/).filter(Boolean);
+  const isBatch = command === "batch";
+  if (isBatch) {
+    if (!batchTargets.length) {
+      setStatus("admin-run-message", "Informe os alvos do batch (etiquetas ou pares SRC=DST).", "error");
+      return;
+    }
+    if (Boolean(src) !== Boolean(dst)) {
+      setStatus("admin-run-message", "Preencha origem e destino juntos ou use pares SRC=DST nos alvos.", "error");
+      return;
+    }
+  } else if (!src || !dst) {
     setStatus("admin-run-message", "Informe a origem e o destino (s3://bucket/prefixo/).", "error");
     return;
   }
-  const args = ["--src", src, "--dst", dst];
+  const args = isBatch ? [...batchTargets] : ["--src", src, "--dst", dst];
+  if (isBatch && src && dst) args.push("--src", src, "--dst", dst);
   if (label) args.push("--label", label);
+  if (profile) args.push("--profile", profile);
   const wide = ["plan", "status", "verify", "copy", "parity", "auto", "batch"];
   if ((command === "auto" || command === "batch") || ($("admin-max-list").checked && wide.includes(command))) {
     args.push("--max-list", "700000");
@@ -1102,17 +1127,29 @@ async function poll(runId) {
       return;
     }
     if (state.consumer === "admin") {
-      const succeeded = data.exit_code === 0;
+      const cancelled = data.status === "cancelled";
+      const succeeded = data.exit_code === 0 && !cancelled;
       $("cancel-run").hidden = true;
       $("progress-back").hidden = false;
-      setStatus(
-        "admin-run-message",
-        succeeded
-          ? "Comando concluído."
-          : "Comando falhou; a saída completa está na tela de execução.",
-        succeeded ? "ok" : "error"
-      );
-      if (succeeded) show("admin-panel");
+      if (cancelled) {
+        setStatus("admin-run-message", "Execução cancelada.");
+      } else {
+        setStatus(
+          "admin-run-message",
+          succeeded
+            ? "Comando concluído."
+            : "Comando falhou; a saída completa está na tela de execução.",
+          succeeded ? "ok" : "error"
+        );
+      }
+      if (succeeded || cancelled) show("admin-panel");
+      return;
+    }
+    if (data.status === "cancelled") {
+      $("result-verdict").textContent = "Download cancelado.";
+      $("result-verdict").className = "error";
+      $("result-dest").textContent = $("dest-path").value;
+      show("result");
       return;
     }
     $("result-verdict").textContent = data.exit_code === 0

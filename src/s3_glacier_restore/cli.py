@@ -238,8 +238,11 @@ def _setup(args: argparse.Namespace) -> tuple[RestoreConfig, AuditLogger, object
         print(f"ERRO: configuracao invalida: {exc}", file=sys.stderr)
         sys.exit(EXIT_BLOCKED)
     logger = AuditLogger(logger_log_dir(cfg), cfg.run_id, cfg.serial, cfg.profile)
-    session = build_session(cfg.profile, cfg.region)
     try:
+        # build_session raises ProfileNotFound for an unknown --profile. Keep it
+        # inside this guard: the frozen exe is windowed, and an escaped exception
+        # opens a modal dialog that never releases the parent process.
+        session = build_session(cfg.profile, cfg.region)
         sts = sts_client(session, cfg.region)
         ident, _, _ = timed(sts.get_caller_identity)
         account = str(ident.get("Account", "")) if ident else ""

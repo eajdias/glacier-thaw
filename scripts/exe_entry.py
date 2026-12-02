@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import traceback
 
 # Windowed PyInstaller builds set std streams to None. The child protocol uses
 # stdout to emit JSON, so restore inherited handles (or devnull on the server).
@@ -21,6 +22,30 @@ if sys.stdout is None or sys.stderr is None:  # pragma: no cover - frozen only
         if sys.stderr is None:
             sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
 
-from s3_glacier_restore.ui.entry import main
 
-raise SystemExit(main())
+def run() -> int:
+    """Import lazily so import-time failures are guarded by ``guarded_run``."""
+    from s3_glacier_restore.ui.entry import main
+
+    return main()
+
+
+def guarded_run() -> int:
+    """Turn escaped exceptions into an exit code, never a modal traceback dialog.
+
+    A windowed PyInstaller build (``console=False``) shows a blocking
+    "Unhandled exception" dialog when an exception reaches the bootloader; the
+    UI then waits forever for a child that never exits. ``SystemExit`` from the
+    CLI/argparse path must pass through unchanged.
+    """
+    try:
+        return run()
+    except SystemExit:
+        raise
+    except BaseException:
+        traceback.print_exc()
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(guarded_run())

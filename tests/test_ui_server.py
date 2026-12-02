@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from s3_glacier_restore.ui import auth, server
+from s3_glacier_restore.ui.runner import SpawnError
 
 SERIAL = "1234-5678-90"
 DST = "s3://bucket-test/1234-5678-90/"
@@ -215,6 +216,20 @@ def test_admin_run_rejects_download_without_spawning(tmp_path: Path) -> None:
     assert status == 400
     assert payload["ok"] is False
     assert runner.calls == [("admin_run", ("download", ()))]
+
+
+def test_admin_run_spawn_failure_returns_503(tmp_path: Path) -> None:
+    class FailingRunner(FakeRunner):
+        def admin_run(self, command: str, args: list[str]) -> str:
+            raise SpawnError("nao foi possivel iniciar o processo local")
+
+    with _running(FailingRunner(), tmp_path) as (port, _):
+        status, payload, _ = _request(
+            port, "POST", "/api/admin/run", {"command": "verify", "args": []}
+        )
+
+    assert status == 503
+    assert payload == {"ok": False, "error": "nao foi possivel iniciar o processo local"}
 
 
 def test_invalid_block_error_has_no_secret(tmp_path: Path) -> None:
