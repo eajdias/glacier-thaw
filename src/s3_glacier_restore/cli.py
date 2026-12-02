@@ -87,13 +87,18 @@ def _auto_common(sp: argparse.ArgumentParser, serial_required: bool = True) -> N
     sp.add_argument(
         "--wait-seconds",
         type=int,
-        default=14400,
-        help="Grace before the first status check (default 4h)",
+        default=1800,
+        help="Grace before the first status check (default 30 min)",
     )
     sp.add_argument(
         "--poll-seconds", type=int, default=3600, help="Interval between status checks (default 1h)"
     )
-    sp.add_argument("--max-polls", type=int, default=24)
+    sp.add_argument(
+        "--max-polls",
+        type=int,
+        default=60,
+        help="Status checks before pausing the run (default 60)",
+    )
     sp.add_argument("--state-dir", default="state")
     sp.add_argument("--handoff-dir", default="handoff")
     sp.add_argument("--force", action="store_true", help="Restart even if done/failed")
