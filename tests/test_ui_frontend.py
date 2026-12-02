@@ -125,6 +125,17 @@ def test_admin_and_client_use_s3_uri_fields() -> None:
     assert "label: state.label" in download
 
 
+def test_admin_panel_supports_profile_and_batch_targets() -> None:
+    html = _html()
+    assert 'id="admin-profile"' in html
+    assert 'id="admin-batch-targets"' in html
+    assert 'placeholder="default"' in html
+    assert 'id="admin-batch-help"' in html
+    assert '"--profile"' in html
+    assert "batchTargets" in html
+    assert "SRC=DST" in html
+
+
 def test_theme_toggle_is_local_and_persistent() -> None:
     html = _html()
     assert 'id="theme-toggle"' in html

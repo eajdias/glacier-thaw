@@ -247,22 +247,27 @@ SmartScreen. Nunca passe URIs, etiqueta ou credencial de cliente no build.
 1. Abrir o exe → **Administrador** → senha definida no build (padrão `eajdias`).
 2. Preencher origem e destino (`s3://bucket/prefixo/`) e, se o prefixo for
    genérico, a etiqueta (quando o prefixo termina no padrão `NNNN-NNNN-NN`,
-   ela é inferida sozinha).
+   ela é inferida sozinha). O campo **Perfil AWS** escolhe o perfil local
+   (vazio = `default`).
 3. Executar `auto` (cadeia completa) ou `status` → `copy` → `verify` pelos cartões
    individuais. `restore`/`plan`/`perms` também estão disponíveis.
-4. Usar o campo "argumentos extras" para ajustes como `--workers 20`,
+4. Para `batch`, preencher **Alvos do batch** com etiquetas separadas por espaço
+   (ou pares `SRC=DST`); origem/destino, quando preenchidos juntos, são a base
+   dos alvos por etiqueta.
+5. Usar o campo "argumentos extras" para ajustes como `--workers 20`,
    `--log-dir`, `--report-dir` ou `--dry-run`.
-5. Para trocar a senha neste computador, usar **Senha administrativa** → nova
+6. Para trocar a senha neste computador, usar **Senha administrativa** → nova
    senha → **Alterar senha**. O digest fica em
    `%LOCALAPPDATA%\s3-glacier-restore\admin-auth.json`; apague o arquivo para
    voltar à senha do build.
 
-O painel admin usa o **perfil padrão do AWS CLI local** (`default`) e herda o
-ambiente da máquina; não pede o bloco do cliente e não executa `download`.
-`auto`/`batch` já usam `--max-list 700000` e `--workers 20`; as etapas isoladas
-só recebem o `--max-list` se a opção "max-list 700000" for marcada. Trilhas e
-relatórios ficam em `logs\`/`reports\` relativos ao diretório de trabalho do exe,
-a menos que os diretórios sejam passados nos argumentos extras.
+O painel admin herda o ambiente da máquina e usa o perfil AWS escolhido no campo
+**Perfil AWS** (`default` quando vazio); não pede o bloco do cliente e não
+executa `download`. `auto`/`batch` já usam `--max-list 700000` e `--workers 20`;
+as etapas isoladas só recebem o `--max-list` se a opção "max-list 700000" for
+marcada. Trilhas e relatórios ficam em `logs\`/`reports\` relativos ao diretório
+de trabalho do exe, a menos que os diretórios sejam passados nos argumentos
+extras.
 
 Se o comando parecer não executar, confira os argumentos extras: o exe encaminha
 `auto`, `status`, `copy` etc. direto à CLI (`__child` é uso interno).

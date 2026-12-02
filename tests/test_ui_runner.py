@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -41,9 +43,9 @@ def _clean_runs() -> None:
 
 
 class FakeCompleted:
-    def __init__(self, stdout: str) -> None:
+    def __init__(self, stdout: str, returncode: int = 0) -> None:
         self.stdout = stdout
-        self.returncode = 0
+        self.returncode = returncode
 
 
 class FakeProcess:
@@ -58,6 +60,23 @@ class FakeProcess:
 
     def terminate(self) -> None:
         self.terminated = True
+
+
+class HangingProcess(FakeProcess):
+    """Blocks in wait() until terminate(), like a real running child."""
+
+    def __init__(self, lines: list[str]) -> None:
+        super().__init__(lines)
+        self._release = threading.Event()
+
+    def wait(self) -> int:
+        self._release.wait(timeout=2)
+        self.returncode = -15
+        return -15
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self._release.set()
 
 
 def test_validate_argv_has_no_secret_and_env_has_child_variables(
@@ -261,3 +280,67 @@ def test_cancel_terminates_running_child(monkeypatch: pytest.MonkeyPatch, tmp_pa
 
     assert runner.cancel(run_id) is True
     assert process.terminated is True
+
+
+def test_json_child_timeout_returns_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(*args: object, **kwargs: object) -> FakeCompleted:
+        raise subprocess.TimeoutExpired(cmd="client.exe", timeout=1)
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+    result = runner._json_child(_block(), ["validate", "--bucket", "b"], timeout=1)
+
+    assert result["ok"] is False
+    assert "tempo esgotado" in str(result["errors"])
+
+
+def test_json_child_exposes_last_line_when_output_is_not_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = "aviso inicial\nfalha final do filho\n"
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda *a, **k: FakeCompleted(output, returncode=2)
+    )
+
+    result = runner._json_child(_block(), ["plan"])
+
+    assert result["ok"] is False
+    detail = str(result["errors"])
+    assert "falha final do filho" in detail
+    assert "codigo 2" in detail
+
+
+def test_spawn_failure_raises_spawn_error(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def fake_popen(*args: object, **kwargs: object) -> object:
+        raise FileNotFoundError(2, "not found")
+
+    monkeypatch.setattr(runner, "_exe_path", lambda: "missing-client.exe")
+    monkeypatch.setattr(runner.subprocess, "Popen", fake_popen)
+
+    with pytest.raises(runner.SpawnError):
+        runner.admin_run("verify", ["--serial", SERIAL])
+    with pytest.raises(runner.SpawnError):
+        runner.start_download(
+            _block(), DST, SERIAL, "sa-east-1", [], str(tmp_path / "out"), appdata_dir=tmp_path
+        )
+
+
+def test_cancel_keeps_cancelled_status(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    process = HangingProcess(["iniciado"])
+    monkeypatch.setattr(runner, "_exe_path", lambda: "client.exe")
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **k: process)
+
+    run_id = runner.start_download(
+        _block(), DST, SERIAL, "sa-east-1", [], str(tmp_path / "out"), appdata_dir=tmp_path
+    )
+
+    assert runner.cancel(run_id) is True
+    progress = runner.progress(run_id)
+    for _ in range(200):
+        if progress["exit_code"] is not None:
+            break
+        time.sleep(0.01)
+        progress = runner.progress(run_id)
+
+    assert progress["status"] == "cancelled"
+    assert progress["exit_code"] == -15

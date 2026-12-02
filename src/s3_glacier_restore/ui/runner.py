@@ -17,6 +17,7 @@ from ..locations import infer_label, parse_s3_location
 
 _RUNS: dict[str, dict[str, object]] = {}
 _LOCK = threading.RLock()
+_CHILD_TIMEOUT_SECONDS = 300.0
 _ADMIN_COMMANDS = frozenset(
     {"perms", "plan", "restore", "status", "copy", "verify", "parity", "auto", "batch"}
 )
@@ -35,6 +36,10 @@ _CHILD_CREDENTIAL_OVERRIDES = (
     "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
     "AWS_CONTAINER_CREDENTIALS_FULL_URI",
 )
+
+
+class SpawnError(RuntimeError):
+    """The local child process could not be started (missing exe, permissions)."""
 
 
 def _exe_path() -> str:
@@ -58,7 +63,9 @@ def _child_env(block: str, region: str = "") -> dict[str, str]:
     return env
 
 
-def _json_child(block: str, args: list[str]) -> dict[str, object]:
+def _json_child(
+    block: str, args: list[str], timeout: float = _CHILD_TIMEOUT_SECONDS
+) -> dict[str, object]:
     try:
         env = _child_env(block)
     except CredentialBlockError as exc:
@@ -72,16 +79,26 @@ def _json_child(block: str, args: list[str]) -> dict[str, object]:
             capture_output=True,
             text=True,
             shell=False,
+            timeout=timeout,
         )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "errors": ["tempo esgotado aguardando o processo local"]}
     except OSError as exc:
-        return {"ok": False, "errors": [type(exc).__name__]}
+        return {"ok": False, "errors": [f"falha ao iniciar processo: {type(exc).__name__}"]}
     lines = [line for line in completed.stdout.splitlines() if line.strip()]
     if not lines:
-        return {"ok": False, "errors": ["saida vazia"]}
+        return {
+            "ok": False,
+            "errors": [f"saida vazia (codigo {completed.returncode})"],
+        }
     try:
         payload = json.loads(lines[-1])
     except json.JSONDecodeError:
-        return {"ok": False, "errors": ["saida invalida"]}
+        detail = lines[-1][:300]
+        return {
+            "ok": False,
+            "errors": [f"saida invalida (codigo {completed.returncode}): {detail}"],
+        }
     if not isinstance(payload, dict):
         return {"ok": False, "errors": ["saida invalida"]}
     return payload
@@ -163,7 +180,8 @@ def _read_process(run_id: str, process: subprocess.Popen[str]) -> None:
     with _LOCK:
         state = _RUNS[run_id]
         state["exit_code"] = code
-        state["status"] = "done" if code == 0 else "failed"
+        if state["status"] != "cancelled":
+            state["status"] = "done" if code == 0 else "failed"
 
 
 def _flag(cmd: list[str], *names: str) -> str:
@@ -195,16 +213,21 @@ def _admin_label(cmd: list[str]) -> str:
 
 
 def _spawn(cmd: list[str], env: dict[str, str] | None) -> tuple[str, subprocess.Popen[str]]:
-    process = subprocess.Popen(
-        cmd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        shell=False,
-    )
+    try:
+        process = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            shell=False,
+        )
+    except OSError as exc:
+        raise SpawnError(
+            f"nao foi possivel iniciar o processo local: {type(exc).__name__}"
+        ) from exc
     run_id = make_run_id("admin" if cmd[1] in _ADMIN_COMMANDS else _admin_label(cmd))
     with _LOCK:
         _RUNS[run_id] = _new_state(process)
@@ -264,16 +287,21 @@ def start_download(
     ]
     for prefix in prefixes:
         cmd.extend(["--prefix", prefix])
-    process = subprocess.Popen(
-        cmd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        shell=False,
-    )
+    try:
+        process = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            shell=False,
+        )
+    except OSError as exc:
+        raise SpawnError(
+            f"nao foi possivel iniciar o processo local: {type(exc).__name__}"
+        ) from exc
     with _LOCK:
         _RUNS[run_id] = _new_state(process)
     threading.Thread(target=_read_process, args=(run_id, process), daemon=True).start()

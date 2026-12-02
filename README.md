@@ -125,9 +125,11 @@ first launch.
 
 Open the exe → **Administrador** → password (default `eajdias` or the one set at
 build) → source and destination (`s3://bucket/prefix/`, optional label) → run
-`auto` (or the isolated steps). The panel uses the machine's default AWS CLI
-profile (`default`), never asks for client credentials, and **never downloads**.
-`auto` and `batch` already come with `--max-list 700000`.
+`auto` (or the isolated steps). The **AWS profile** field selects the local
+profile (empty = `default`); the panel never asks for client credentials and
+**never downloads**. For `batch`, fill **Batch targets** with space-separated
+labels (or `SRC=DST` pairs); source/destination become the base for label
+targets. `auto` and `batch` already come with `--max-list 700000`.
 
 ### Client panel
 

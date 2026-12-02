@@ -389,7 +389,9 @@ def _resolve_target(item: str, base: AutoOptions) -> AutoOptions:
     )
 
 
-def _options_from_args(args: Namespace, serial: str | None = None) -> AutoOptions:
+def _options_from_args(
+    args: Namespace, serial: str | None = None, require_label: bool = True
+) -> AutoOptions:
     src_raw = (getattr(args, "src", "") or "").strip()
     dst_raw = (getattr(args, "dst", "") or "").strip()
     if src_raw or dst_raw:
@@ -397,7 +399,10 @@ def _options_from_args(args: Namespace, serial: str | None = None) -> AutoOption
             raise ValueError("informe --src e --dst com URIs S3")
         src = parse_s3_location(src_raw)
         dst = parse_s3_location(dst_raw)
-        label = infer_label((serial or args.serial or ""), src.prefix, dst.prefix)
+        explicit = serial or args.serial or ""
+        # batch targets carry their own labels; a bare bucket (empty prefix) is
+        # a valid base and must not force a label on the batch itself.
+        label = infer_label(explicit, src.prefix, dst.prefix) if explicit or require_label else ""
         return AutoOptions(
             serial=label,
             profile=args.profile,
@@ -423,7 +428,7 @@ def _options_from_args(args: Namespace, serial: str | None = None) -> AutoOption
             dry_run=args.dry_run,
         )
     return AutoOptions(
-        serial=serial or args.serial,
+        serial=serial or args.serial or "",
         profile=args.profile,
         region=args.region,
         src_bucket=args.src_bucket,
@@ -451,7 +456,7 @@ def cmd_auto(args: Namespace) -> int:
 
 
 def cmd_batch(args: Namespace) -> int:
-    base = _options_from_args(args)
+    base = _options_from_args(args, require_label=False)
     targets = [_resolve_target(item, base) for item in list(args.serials)]
     return run_batch(targets, base, max_parallel=args.max_parallel)
 
