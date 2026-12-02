@@ -80,6 +80,10 @@ in code, logs, reports or commit — grep for `AKIA|Secret|password` before comm
   commands do not advance it: to skip an already completed restore, continue
   with the isolated steps or set `phase: wait` in
   `state/<SERIAL>-<profile>.json` before calling `auto`.
+- **`auto` resumes without `--force`.** A failed phase is retried on the next
+  `auto`; a run that exhausts `--max-polls` during `wait` stays at `wait` and
+  skips the initial grace period on resume. `--force` is the only path that
+  restarts from scratch. Defaults: `--wait-seconds 1800`, `--max-polls 60`.
 - **PowerShell wrappers:** a function that writes to the output stream and then
   `return $code` returns ALL accumulated output, not just the exit code —
   `$rc -ne 0` then fires a false abort after a successful step. Run the native

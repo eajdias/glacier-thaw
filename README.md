@@ -173,7 +173,7 @@ uv run python -m s3_glacier_restore auto \
   --profile verificar
 ```
 
-Sequence: `restore` → wait 4h → `status` repeat until 100% → `copy` in
+Sequence: `restore` → wait 30 min → `status` repeat until 100% → `copy` in
 `STANDARD` → `verify` → writes `handoff/<SERIAL>-download.txt` and
 `state/<SERIAL>.done`. `download` is **never** triggered.
 
@@ -184,11 +184,12 @@ produce an empty destination. To bypass the gate (exploratory use),
 
 Checkpoint in `state/<SERIAL>-<profile>.json`: interrupted? Run the same
 command again and it resumes from the recorded `phase`
-(`restore`/`wait`/`copy`/`verify`/`handoff`). There is no per-phase
-`status=done`: `status` is for the whole run (`done` ends it; `failed`
-requires `--force`). `--dry-run` simulates `restore`/`copy` (the `status` gate
-keeps reading via HEAD; `verify` and the handoff remain real). Timing knobs:
-`--wait-seconds`, `--poll-seconds`, `--max-polls`.
+(`restore`/`wait`/`copy`/`verify`/`handoff`). A run that exhausts the status
+checks stays resumable at `wait` and continues without `--force`; `--force`
+restarts from scratch. Timing knobs: `--wait-seconds` (default 30 min),
+`--poll-seconds` (1h) and `--max-polls` (60, about 60h of coverage). `--dry-run`
+simulates `restore`/`copy` (the `status` gate keeps reading via HEAD; `verify`
+and the handoff remain real).
 
 Resume is per-`auto`, not per-project: if you ran `restore`/`copy` through the
 isolated commands, it does not inherit that progress and starts at `restore`.

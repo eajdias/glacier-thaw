@@ -191,12 +191,12 @@ O `download` **nunca** é executado. Ao terminar:
 - `handoff/<SERIAL>-download.txt` — comando pronto para o operador.
 
 Retomada: rode o mesmo comando após uma interrupção; a retomada usa o campo
-`phase` do checkpoint (`restore`/`wait`/`copy`/`verify`/`handoff`), não um
-`status=done` por fase. `status=done` encerra sem fazer nada; `status=failed`
-exige `--force` para recomeçar. Se o `restore` foi feito pelos comandos
-isolados (seção 3), o `auto` não herda isso e começa em `restore`: continue
-pelo fluxo isolado ou ajuste `phase` para `wait` no checkpoint antes de
-chamar `auto`.
+`phase` do checkpoint (`restore`/`wait`/`copy`/`verify`/`handoff`). Se a espera
+do restore esgotar as checagens, o checkpoint fica em `wait` e o próximo `auto`
+continua de onde parou — **sem** `--force`. `--force` reinicia o run do zero. Se
+o `restore` foi feito pelos comandos isolados (seção 3), o `auto` não herda isso
+e começa em `restore`: continue pelo fluxo isolado ou ajuste `phase` para `wait`
+no checkpoint antes de chamar `auto`.
 
 Gate de seguranca: o `copy` só roda quando `status` disser
 `restaurados=N em_andamento=0 nao_solicitados=0 falhas=0 de N` com `N > 0`.
@@ -204,10 +204,10 @@ Isso é obrigatório porque o restore não muda a `StorageClass` — sem o gate,
 `copy` skipping todos os arquivados produziria um bucket vazio. `--force-copy`
 existe apenas para diagnóstico e não é recomendado em entrega.
 
-Ajustes de janela: `--wait-seconds` (default 14400 = 4h),
-`--poll-seconds` (3600 = 1h), `--max-polls` (24). `auto`/`batch` já vêm com
-`--workers 20` e `--max-list 700000` (alinhados a `AutoOptions`); os comandos
-isolados usam 8 e 20000. Prefixos maiores que 700000 exigem `--max-list`
+Ajustes de janela: `--wait-seconds` (default 1800 = 30 min),
+`--poll-seconds` (3600 = 1h), `--max-polls` (60, ~60h de cobertura). `auto`/`batch`
+já vêm com `--workers 20` e `--max-list 700000` (alinhados a `AutoOptions`); os
+comandos isolados usam 8 e 20000. Prefixos maiores que 700000 exigem `--max-list`
 explícito.
 
 `--dry-run` cobre `restore` e `copy`; o gate de `status` continua fazendo HEAD
@@ -215,8 +215,9 @@ e, se o restore não estiver completo, o run falha antes do `copy` — mesmo com
 `--wait-seconds 0 --poll-seconds 0 --max-polls 1`. `verify` e a escrita do
 handoff não são simulados.
 
-Falha em qualquer fase marca o checkpoint como `failed` e **não** dispara as
-seguintes — o handoff só existe se `verify` tiver passado.
+Falha em `restore`/`copy`/`verify` mantém o checkpoint na fase que falhou e
+**não** dispara as seguintes; o próximo `auto` repete a fase (sem `--force`) e
+o handoff só existe se `verify` tiver passado.
 
 ## 11. Entrega com o exe único (admin + cliente)
 

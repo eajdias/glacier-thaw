@@ -134,6 +134,8 @@ def test_admin_panel_supports_profile_and_batch_targets() -> None:
     assert '"--profile"' in html
     assert "batchTargets" in html
     assert "SRC=DST" in html
+    assert "rode de novo para retomar" in html
+    assert "até 60h" in html
 
 
 def test_theme_toggle_is_local_and_persistent() -> None:

@@ -294,6 +294,32 @@ def test_json_child_timeout_returns_error(monkeypatch: pytest.MonkeyPatch) -> No
     assert "tempo esgotado" in str(result["errors"])
 
 
+def test_list_prefixes_uses_listing_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_json_child(block: str, args: list[str], timeout: float = 0.0) -> dict[str, object]:
+        captured["timeout"] = timeout
+        return {"ok": True}
+
+    monkeypatch.setattr(runner, "_json_child", fake_json_child)
+    runner.list_prefixes(_block(), DST, "")
+
+    assert captured["timeout"] == runner._LIST_TIMEOUT_SECONDS
+
+
+def test_sample_heads_uses_listing_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_json_child(block: str, args: list[str], timeout: float = 0.0) -> dict[str, object]:
+        captured["timeout"] = timeout
+        return {"ok": True}
+
+    monkeypatch.setattr(runner, "_json_child", fake_json_child)
+    runner.sample_heads(_block(), DST, "", ["Images/"])
+
+    assert captured["timeout"] == runner._LIST_TIMEOUT_SECONDS
+
+
 def test_json_child_exposes_last_line_when_output_is_not_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

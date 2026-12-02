@@ -18,6 +18,7 @@ from ..locations import infer_label, parse_s3_location
 _RUNS: dict[str, dict[str, object]] = {}
 _LOCK = threading.RLock()
 _CHILD_TIMEOUT_SECONDS = 300.0
+_LIST_TIMEOUT_SECONDS = 900.0
 _ADMIN_COMMANDS = frozenset(
     {"perms", "plan", "restore", "status", "copy", "verify", "parity", "auto", "batch"}
 )
@@ -126,6 +127,7 @@ def list_prefixes(block: str, dst: str, label: str = "") -> dict[str, object]:
             "--max-list",
             "700000",
         ],
+        timeout=_LIST_TIMEOUT_SECONDS,
     )
 
 
@@ -141,7 +143,7 @@ def sample_heads(
     for item in prefixes:
         args.extend(["--prefix", item])
     args.extend(["--sample-size", str(sample_size)])
-    return _json_child(block, args)
+    return _json_child(block, args, timeout=_LIST_TIMEOUT_SECONDS)
 
 
 def _new_state(process: subprocess.Popen[str]) -> dict[str, object]:

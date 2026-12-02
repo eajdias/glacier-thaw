@@ -33,6 +33,7 @@ from .locations import LABEL_RE, infer_label, parse_s3_location
 from .s3ops import StatusCounts, collect_status, run_census
 
 PHASES = ("restore", "wait", "copy", "verify", "handoff")
+_HEARTBEAT_SECONDS = 300
 
 
 def _now() -> str:
@@ -53,9 +54,9 @@ class AutoOptions:
     days: int = 7
     max_list: int = 700000
     workers: int = 20
-    wait_seconds: int = 14400
+    wait_seconds: int = 1800
     poll_seconds: int = 3600
-    max_polls: int = 24
+    max_polls: int = 60
     state_dir: Path = field(default_factory=lambda: Path("state"))
     handoff_dir: Path = field(default_factory=lambda: Path("handoff"))
     log_dir: Path = field(default_factory=lambda: Path("logs"))
@@ -222,6 +223,29 @@ def write_handoff(opts: AutoOptions, state: AutoState) -> Path:
     return path
 
 
+def _minutes(seconds: int) -> str:
+    return f"{max(1, round(seconds / 60))} min"
+
+
+def _sleep_with_status(
+    seconds: int,
+    sleep_fn: Callable[[float], None],
+    serial: str,
+    reason: str,
+    heartbeat: int = _HEARTBEAT_SECONDS,
+) -> None:
+    """Sleep in chunks, printing a heartbeat so the UI never looks frozen."""
+    remaining = max(0, int(seconds))
+    if remaining:
+        print(f"[{serial}] {reason} (~{_minutes(remaining)}).", flush=True)
+    while remaining > 0:
+        chunk = min(heartbeat, remaining)
+        sleep_fn(chunk)
+        remaining -= chunk
+        if remaining > 0:
+            print(f"[{serial}] {reason} - faltam ~{_minutes(remaining)}.", flush=True)
+
+
 def run_auto(
     opts: AutoOptions,
     commands: AutoCommands | None = None,
@@ -246,11 +270,14 @@ def run_auto(
     if state.status == "done" and not opts.force:
         print(f"[{opts.serial}] ja concluido - nada a fazer.")
         return EXIT_OK
-    if state.status == "failed" and not opts.force:
-        print(f"[{opts.serial}] estado failed - rode com --force para retomar.")
-        return EXIT_ERROR
     if opts.force:
         state = AutoState(serial=opts.serial, profile=opts.profile)
+    elif state.status == "failed":
+        print(
+            f"[{opts.serial}] retomando da fase {state.phase} "
+            "(use --force para reiniciar do zero).",
+            flush=True,
+        )
     state.status = "running"
     state.error = ""
 
@@ -293,31 +320,66 @@ def run_auto(
                 return EXIT_ERROR
 
         elif phase == "wait":
-            if opts.wait_seconds > 0:
-                sleep_fn(opts.wait_seconds)
+            max_polls = max(1, opts.max_polls)
+            first_wait = state.attempts.get("wait", 0) == 1
+            if first_wait and opts.wait_seconds > 0:
+                _sleep_with_status(
+                    opts.wait_seconds,
+                    sleep_fn,
+                    opts.serial,
+                    "restore solicitado; aguardando a primeira checagem",
+                )
+            elif not first_wait:
+                print(
+                    f"[{opts.serial}] retomando a espera do restore; checando agora.",
+                    flush=True,
+                )
             counts = StatusCounts()
-            for attempt in range(1, max(1, opts.max_polls) + 1):
+            for attempt in range(1, max_polls + 1):
                 counts = commands.status_fn(opts, None)
                 state.last_status = counts.summary()
                 state.save(state_path)
-                print(f"[{opts.serial}] status {attempt}/{opts.max_polls}: {counts.summary()}")
+                print(
+                    f"[{opts.serial}] status {attempt}/{max_polls}: {counts.summary()}",
+                    flush=True,
+                )
                 if counts.complete:
                     break
-                if attempt < opts.max_polls:
-                    sleep_fn(opts.poll_seconds)
+                if attempt < max_polls:
+                    _sleep_with_status(
+                        opts.poll_seconds,
+                        sleep_fn,
+                        opts.serial,
+                        "restore em andamento; proxima checagem",
+                    )
             if not counts.complete and not opts.force_copy:
-                state.status = "failed"
-                state.error = f"restore incompleto: {counts.summary()}"
+                # Keep the checkpoint resumable: the next `auto` starts at wait
+                # and skips the initial grace period.
+                state.status = "running"
+                state.phase = "wait"
+                state.error = (
+                    f"restore ainda em andamento apos {max_polls} checagens: {counts.summary()}"
+                )
                 state.save(state_path)
                 logger.log(
                     "ERROR",
                     "auto",
-                    "auto:phase:block",
+                    "auto:phase:wait",
                     f"serial:{opts.serial}",
                     "blocked",
                     extra={"phase": "wait", "status": counts.summary()},
                 )
-                return EXIT_ERROR
+                print(
+                    f"[{opts.serial}] restore ainda em andamento apos {max_polls} checagens "
+                    f"({counts.summary()}).",
+                    flush=True,
+                )
+                print(
+                    f"[{opts.serial}] checkpoint mantido: rode `auto` de novo para continuar "
+                    "(nao precisa de --force).",
+                    flush=True,
+                )
+                return EXIT_BLOCKED
             state.last_status = counts.summary() + (" [FORCE]" if opts.force_copy else "")
 
         elif phase == "copy":
@@ -452,12 +514,20 @@ def _options_from_args(
 
 
 def cmd_auto(args: Namespace) -> int:
-    return run_auto(_options_from_args(args))
+    try:
+        return run_auto(_options_from_args(args))
+    except ValueError as exc:
+        print(f"ERRO: {exc}", file=sys.stderr)
+        return EXIT_BLOCKED
 
 
 def cmd_batch(args: Namespace) -> int:
-    base = _options_from_args(args, require_label=False)
-    targets = [_resolve_target(item, base) for item in list(args.serials)]
+    try:
+        base = _options_from_args(args, require_label=False)
+        targets = [_resolve_target(item, base) for item in list(args.serials)]
+    except ValueError as exc:
+        print(f"ERRO: {exc}", file=sys.stderr)
+        return EXIT_BLOCKED
     return run_batch(targets, base, max_parallel=args.max_parallel)
 
 

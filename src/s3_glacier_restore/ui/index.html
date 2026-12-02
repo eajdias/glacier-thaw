@@ -570,7 +570,7 @@
     <p id="admin-extra-help" class="hint">Flags adicionais repassadas ao comando. Ex.: <code>--tier Bulk</code> ou <code>--days 14</code>.</p>
     <div class="subhead">
       <h3>Comandos</h3>
-      <p class="hint">auto e batch sempre usam <code>--max-list 700000</code>.</p>
+      <p class="hint">auto e batch sempre usam <code>--max-list 700000</code>. O <code>auto</code> espera 30 min, checa a cada 1h por até 60h e retoma sem <code>--force</code>.</p>
     </div>
     <div id="admin-cards" class="cards" aria-label="Comandos administrativos"></div>
     <p id="admin-run-message" class="status-line" role="status" aria-live="polite"></p>
@@ -1138,7 +1138,9 @@ async function poll(runId) {
           "admin-run-message",
           succeeded
             ? "Comando concluído."
-            : "Comando falhou; a saída completa está na tela de execução.",
+            : data.exit_code === 2
+              ? "Comando bloqueado; leia a saída e rode de novo para retomar."
+              : "Comando falhou; a saída completa está na tela de execução.",
           succeeded ? "ok" : "error"
         );
       }
