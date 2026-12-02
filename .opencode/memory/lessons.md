@@ -12,6 +12,8 @@
 - 2026-11-25 ❌ Escrever corpo JSON com `Set-Content -Encoding utf8` no Windows PowerShell 5.1 → ✅ `[System.IO.File]::WriteAllText(..., UTF8Encoding($false))` ou `utf8NoBom` no PS7 (porque o BOM vira `json invalido` no servidor; smoke com `curl.exe` falhou até trocar).
 - 2026-11-25 ❌ Gerar build ou manifesto por cliente no exe → ✅ Manter o exe runtime-configurado: serial, buckets e credenciais pela UI (porque 1 binário serve ~10 clientes/dia sem rebuild; dado de cliente no binário cria acoplamento e risco de vazamento).
 - 2026-11-25 ❌ Tratar todo primeiro argumento do exe como diretório de appdata → ✅ Rotear subcomandos CLI conhecidos para `cli.main`, com diretório real tendo precedência (porque o painel admin chamava `auto`/`verify` e o exe abria outro servidor em vez de executar).
+- 2026-12-02 ❌ Matar apenas o PID retornado pelo `Start-Process` do servidor onefile → ✅ Encerrar também processos `s3-download-client.exe` cujo `CommandLine` contenha o caminho do exe, excluindo o PID atual (porque o bootloader pai some e o filho do servidor continua segurando `dist\s3-download-client.exe`, quebrando o rebuild com `WinError 5`).
+- 2026-12-02 ❌ Exigir etiqueta na base do `batch` (`--src s3://bucket/ --dst s3://bucket/`) → ✅ `_options_from_args(..., require_label=False)` e inferir a etiqueta só nos alvos (porque `s3://bucket/` sem prefixo é base válida e é exatamente o que o cartão do painel envia).
 
 ## Padrões / Preferências (o que funciona)
 
