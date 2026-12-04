@@ -99,6 +99,20 @@ def test_progressbar_has_aria_value() -> None:
     assert 'aria-valuenow="' in match.group(0)
 
 
+def test_validate_credentials_shows_progress_while_listing() -> None:
+    html = _html()
+    assert 'id="client-credentials-status"' in html
+    assert "startCredentialsProgress" in html
+    assert "stopCredentialsProgress" in html
+    validate = html[
+        html.index("async function validateCredentials") : html.index("function renderPrefixes")
+    ]
+    assert validate.index("Validando credenciais") < validate.index('"/api/validate-credentials"')
+    assert validate.index("Listando pastas") < validate.index('"/api/list-prefixes"')
+    assert "finally" in validate
+    assert "stopCredentialsProgress();" in validate
+
+
 def test_credentials_are_cleared_after_download_response() -> None:
     html = _html()
     index = html.index('"/api/download"')
@@ -146,6 +160,42 @@ def test_theme_toggle_is_local_and_persistent() -> None:
     assert "s3-restore-theme" in html
     assert "prefers-color-scheme: dark" in html
     assert "color-scheme: dark" in html
+
+
+def test_admin_requests_require_session_token() -> None:
+    html = _html()
+    assert "X-Admin-Token" in html
+    assert "state.adminToken" in html
+    assert "result.token" in html
+    run = html[
+        html.index("async function runAdminCommand") : html.index(
+            "async function changeAdminPassword"
+        )
+    ]
+    assert '"X-Admin-Token": state.adminToken' in run
+    change = html[
+        html.index("async function changeAdminPassword") : html.index(
+            "function resetAdminPasswordForm"
+        )
+    ]
+    assert '"X-Admin-Token": state.adminToken' in change
+
+
+def test_api_only_raises_on_http_error() -> None:
+    html = _html()
+    api = html[html.index("async function api(") : html.index("function renderAdminCards")]
+    assert "if (!response.ok)" in api
+    assert "data.ok === false" not in api
+
+
+def test_pick_folder_shows_feedback() -> None:
+    html = _html()
+    pick = html[
+        html.index("async function pickFolder") : html.index("async function startDownload")
+    ]
+    assert "Abrindo seletor de pasta" in pick
+    assert "button.disabled = true" in pick
+    assert "Pasta selecionada" in pick
 
 
 def _dark_tokens() -> dict[str, str]:

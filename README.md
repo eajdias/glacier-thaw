@@ -82,8 +82,9 @@ uv run python -m s3_glacier_restore download --serial 1234-5678-90 --profile ver
 uv run python -m s3_glacier_restore download --serial 1234-5678-90 --profile verificar --dest ./case --key 1234-5678-90/Images/photo.png --key 1234-5678-90/Database/dump.sql
 
 # Large prefix: --max-list is mandatory. The isolated default is 20000;
-# plan, verify and parity refuse truncated results (INCONCLUSIVE) —
-# without --max-list 700000 you only see the first 20k keys.
+# plan, verify, parity, restore and copy refuse truncated results
+# (INCONCLUSIVE/BLOQUEADO), and download refuses a truncated listing too —
+# without --max-list 700000 the command stops instead of delivering a subset.
 
 # 5. Audit the credential's permissions
 uv run python -m s3_glacier_restore perms --serial 1234-5678-90 --profile verificar
@@ -147,8 +148,8 @@ targets. `auto` and `batch` already come with `--max-list 700000`.
    `env` and the field is cleared when the download starts; if the key is
    rotated, paste the new block — no rebuild needed.
 
-2. Enter the destination (`s3://bucket/prefix/`) and the label, if the prefix is
-   generic → **Validar** (lists folders live).
+2. Enter the destination (`s3://bucket/prefix/`) and, only when the prefix is
+   the bucket root, the label (otherwise it is inferred). → **Validar** (lists folders live).
 3. Select everything or specific folders → **Continuar** (sampled HEAD: 5 per folder).
 4. Choose the local folder → **Verificar espaço** → **Iniciar download**. Same-name folders
    are merged, same-name files are overwritten, and nothing is deleted.

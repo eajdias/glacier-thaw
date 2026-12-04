@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import cast
 
@@ -19,6 +20,7 @@ _RUNS: dict[str, dict[str, object]] = {}
 _LOCK = threading.RLock()
 _CHILD_TIMEOUT_SECONDS = 300.0
 _LIST_TIMEOUT_SECONDS = 900.0
+_MAX_FINISHED_RUNS = 50
 _ADMIN_COMMANDS = frozenset(
     {"perms", "plan", "restore", "status", "copy", "verify", "parity", "auto", "batch"}
 )
@@ -58,6 +60,7 @@ def _child_env(block: str, region: str = "") -> dict[str, str]:
     for key in _CHILD_CREDENTIAL_OVERRIDES:
         env.pop(key, None)
     env.update(creds.as_child_env())
+    env["PYTHONUNBUFFERED"] = "1"
     if region:
         env["AWS_DEFAULT_REGION"] = region
     del creds
@@ -156,6 +159,7 @@ def _new_state(process: subprocess.Popen[str]) -> dict[str, object]:
         "exit_code": None,
         "audit_run_id": "",
         "process": process,
+        "started": time.monotonic(),
     }
 
 
@@ -186,32 +190,18 @@ def _read_process(run_id: str, process: subprocess.Popen[str]) -> None:
             state["status"] = "done" if code == 0 else "failed"
 
 
-def _flag(cmd: list[str], *names: str) -> str:
-    for name in names:
-        if name in cmd:
-            idx = cmd.index(name)
-            if idx + 1 < len(cmd):
-                return cmd[idx + 1]
-    return ""
-
-
-def _admin_label(cmd: list[str]) -> str:
-    """Label for admin run ids: explicit flag wins, else URI inference."""
-    explicit = _flag(cmd, "--serial", "--label")
-    src_raw, dst_raw = _flag(cmd, "--src"), _flag(cmd, "--dst")
-    try:
-        if src_raw or dst_raw:
-            src = parse_s3_location(src_raw) if src_raw else None
-            dst = parse_s3_location(dst_raw) if dst_raw else None
-            return infer_label(
-                explicit,
-                *(p.prefix for p in (src, dst) if p is not None),
-            )
-        if explicit:
-            return infer_label(explicit)
-    except ValueError:
-        pass
-    return explicit or "admin"
+def _prune_finished_runs() -> None:
+    """Keep the most recent finished runs; history must not grow forever."""
+    finished = sorted(
+        (
+            (cast(float, state.get("started", 0.0)), run_id)
+            for run_id, state in _RUNS.items()
+            if state.get("status") != "running"
+        ),
+        key=lambda item: item[0],
+    )
+    for _, run_id in finished[: max(0, len(finished) - _MAX_FINISHED_RUNS)]:
+        _RUNS.pop(run_id, None)
 
 
 def _spawn(cmd: list[str], env: dict[str, str] | None) -> tuple[str, subprocess.Popen[str]]:
@@ -230,9 +220,10 @@ def _spawn(cmd: list[str], env: dict[str, str] | None) -> tuple[str, subprocess.
         raise SpawnError(
             f"nao foi possivel iniciar o processo local: {type(exc).__name__}"
         ) from exc
-    run_id = make_run_id("admin" if cmd[1] in _ADMIN_COMMANDS else _admin_label(cmd))
+    run_id = make_run_id("admin")
     with _LOCK:
         _RUNS[run_id] = _new_state(process)
+        _prune_finished_runs()
     threading.Thread(target=_read_process, args=(run_id, process), daemon=True).start()
     return run_id, process
 
@@ -285,7 +276,6 @@ def start_download(
         dest,
         "--run-id",
         run_id,
-        "--skip-head",
     ]
     for prefix in prefixes:
         cmd.extend(["--prefix", prefix])
@@ -306,6 +296,7 @@ def start_download(
         ) from exc
     with _LOCK:
         _RUNS[run_id] = _new_state(process)
+        _prune_finished_runs()
     threading.Thread(target=_read_process, args=(run_id, process), daemon=True).start()
     del env
     return run_id

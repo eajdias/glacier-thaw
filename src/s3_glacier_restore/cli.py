@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from pathlib import Path
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from .audit import AuditLogger
@@ -190,12 +193,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def resolve_locations(
     args: argparse.Namespace,
-) -> tuple[str, str, str, str, str]:
+) -> tuple[str, str, str | None, str | None]:
     """Resolve (label, src_bucket, src_prefix, dst_bucket, dst_prefix) from CLI args.
 
     URI mode (``--src s3://bucket/prefixo/ --dst ...``) wins and infers the
     label from the last prefix segment; legacy mode derives ``<serial>/``
     prefixes from ``--serial``. Raises ``ValueError`` on incomplete input.
+
+    A prefix of ``None`` means "not provided" (the config applies ``<label>/``);
+    an explicit ``""`` means the whole bucket.
     """
     src_raw = (getattr(args, "src", "") or "").strip()
     dst_raw = (getattr(args, "dst", "") or "").strip()
@@ -216,7 +222,11 @@ def resolve_locations(
     label = infer_label(serial_raw)
     src_bucket = (getattr(args, "src_bucket", "") or "").strip()
     dst_bucket = (getattr(args, "dst_bucket", "") or "").strip()
-    return label, src_bucket, "", dst_bucket, ""
+    # Internal child commands carry explicit prefixes on the namespace; the
+    # public CLI does not, so None keeps the legacy <label>/ default.
+    src_prefix = getattr(args, "src_prefix", None)
+    dst_prefix = getattr(args, "dst_prefix", None)
+    return label, src_bucket, src_prefix, dst_bucket, dst_prefix
 
 
 def _setup(args: argparse.Namespace) -> tuple[RestoreConfig, AuditLogger, object]:
@@ -632,6 +642,12 @@ def cmd_restore(args: argparse.Namespace) -> int:
     if not census.ok:
         print("ERRO: censo falhou - ver trilha.")
         return EXIT_ERROR
+    if census.truncated:
+        print(
+            f"BLOQUEADO - censo cortado em --max-list {cfg.max_list}; "
+            "rode de novo com --max-list maior antes de restaurar."
+        )
+        return EXIT_BLOCKED
     if not census.archived:
         print("Nada arquivado - nada a restaurar.")
         return EXIT_OK
@@ -739,8 +755,80 @@ def cmd_status(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+_MULTIPART_COPY_THRESHOLD = 5 * 1000**3  # CopyObject is limited to 5 GB
+_MULTIPART_PART_SIZE = 256 * 1024**2
+_MULTIPART_HEAD_FIELDS = (
+    "ContentType",
+    "CacheControl",
+    "ContentDisposition",
+    "ContentEncoding",
+    "ContentLanguage",
+    "Expires",
+    "Metadata",
+    "ServerSideEncryption",
+    "SSEKMSKeyId",
+    "SSEKMSEncryptionContext",
+    "BucketKeyEnabled",
+)
+
+
+def _multipart_copy(s3: object, cfg: RestoreConfig, key: str, dst_key: str, size: int) -> None:
+    """Copy an object larger than 5 GB with UploadPartCopy."""
+    head = s3.head_object(Bucket=cfg.src_bucket, Key=key)  # type: ignore[attr-defined]
+    extra = {name: head[name] for name in _MULTIPART_HEAD_FIELDS if head.get(name) is not None}
+    # CopyObject copies tags; multipart upload needs them passed explicitly.
+    with suppress(Exception):
+        tags = s3.get_object_tagging(  # type: ignore[attr-defined]
+            Bucket=cfg.src_bucket, Key=key
+        ).get("TagSet", [])
+        if tags:
+            extra["Tagging"] = urlencode({tag["Key"]: tag["Value"] for tag in tags})
+    part_size = max(_MULTIPART_PART_SIZE, (size + 9999) // 10000)
+    upload = s3.create_multipart_upload(  # type: ignore[attr-defined]
+        Bucket=cfg.dst_bucket,
+        Key=dst_key,
+        StorageClass=cfg.dest_storage_class,
+        **extra,
+    )
+    upload_id = str(upload["UploadId"])
+    parts: list[dict[str, object]] = []
+    try:
+        part_number = 1
+        start = 0
+        while start < size:
+            end = min(start + part_size, size) - 1
+            result = s3.upload_part_copy(  # type: ignore[attr-defined]
+                Bucket=cfg.dst_bucket,
+                Key=dst_key,
+                PartNumber=part_number,
+                UploadId=upload_id,
+                CopySource={"Bucket": cfg.src_bucket, "Key": key},
+                CopySourceRange=f"bytes={start}-{end}",
+            )
+            parts.append(
+                {
+                    "ETag": result["CopyPartResult"]["ETag"],
+                    "PartNumber": part_number,
+                }
+            )
+            part_number += 1
+            start = end + 1
+        s3.complete_multipart_upload(  # type: ignore[attr-defined]
+            Bucket=cfg.dst_bucket,
+            Key=dst_key,
+            UploadId=upload_id,
+            MultipartUpload={"Parts": parts},
+        )
+    except Exception:
+        with suppress(Exception):
+            s3.abort_multipart_upload(  # type: ignore[attr-defined]
+                Bucket=cfg.dst_bucket, Key=dst_key, UploadId=upload_id
+            )
+        raise
+
+
 def _copy_one(
-    s3: object, cfg: RestoreConfig, key: str, storage_class: str
+    s3: object, cfg: RestoreConfig, key: str, storage_class: str, size: int = 0
 ) -> tuple[str, str | None, str | None, int, str]:
     """Copy one key. Returns (outcome, code, msg, duration_ms, reason).
 
@@ -753,15 +841,18 @@ def _copy_one(
             code, msg = err if err is not None else (None, f"restore_state={state}")
             return ("skip", code, msg, 0, "restore not complete")
     dst_key = dst_key_for(key, cfg.src_prefix, cfg.dst_prefix)
-    _, duration, err = timed(
-        s3.copy_object,  # type: ignore[attr-defined]
-        Bucket=cfg.dst_bucket,
-        Key=dst_key,
-        CopySource={"Bucket": cfg.src_bucket, "Key": key},
-        StorageClass=cfg.dest_storage_class,
-        MetadataDirective="COPY",
-        TaggingDirective="COPY",
-    )
+    if size > _MULTIPART_COPY_THRESHOLD:
+        _, duration, err = timed(_multipart_copy, s3, cfg, key, dst_key, size)
+    else:
+        _, duration, err = timed(
+            s3.copy_object,  # type: ignore[attr-defined]
+            Bucket=cfg.dst_bucket,
+            Key=dst_key,
+            CopySource={"Bucket": cfg.src_bucket, "Key": key},
+            StorageClass=cfg.dest_storage_class,
+            MetadataDirective="COPY",
+            TaggingDirective="COPY",
+        )
     if err is None:
         return ("ok", None, None, duration, "copied")
     code, msg = err
@@ -820,6 +911,12 @@ def cmd_copy(args: argparse.Namespace) -> int:
     if not census.ok:
         print("ERRO: censo falhou - ver trilha.")
         return EXIT_ERROR
+    if census.truncated:
+        print(
+            f"BLOQUEADO - censo cortado em --max-list {cfg.max_list}; "
+            "rode de novo com --max-list maior antes de copiar."
+        )
+        return EXIT_BLOCKED
     workers = max(1, int(getattr(args, "workers", 1) or 1))
     print(
         f"Origem -> destino ({cfg.dest_storage_class}, workers={workers})"
@@ -827,7 +924,7 @@ def cmd_copy(args: argparse.Namespace) -> int:
     )
     ok = skip = fail = 0
     # Re-list with keys to copy (census only kept archived keys; list again).
-    items: list[tuple[str, str]] = []
+    items: list[tuple[str, str, int]] = []
     token: str | None = None
     while True:
         params: dict[str, object] = {
@@ -854,7 +951,7 @@ def cmd_copy(args: argparse.Namespace) -> int:
                 )
                 skip += 1
                 continue
-            items.append((key, cls))
+            items.append((key, cls, int(obj.get("Size", 0) or 0)))
             if len(items) >= cfg.max_list:
                 break
         if len(items) >= cfg.max_list:
@@ -872,7 +969,7 @@ def cmd_copy(args: argparse.Namespace) -> int:
         )
 
     if cfg.dry_run:
-        for key, cls in items:
+        for key, cls, _size in items:
             logger.log(
                 "INFO",
                 "copy",
@@ -883,14 +980,16 @@ def cmd_copy(args: argparse.Namespace) -> int:
             )
         ok = len(items)
     elif workers == 1:
-        for done_n, (key, cls) in enumerate(items, 1):
-            outcome, code, msg, duration, reason = _copy_one(s3, cfg, key, cls)
+        for done_n, (key, cls, size) in enumerate(items, 1):
+            outcome, code, msg, duration, reason = _copy_one(s3, cfg, key, cls, size)
             record(key, outcome, code, msg, duration, reason)
             if done_n % 50 == 0:
                 print(f"  ... copiados={ok} pulados={skip} falhas={fail}")
     else:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="copy") as ex:
-            fut_to_key = {ex.submit(_copy_one, s3, cfg, key, cls): key for key, cls in items}
+            fut_to_key = {
+                ex.submit(_copy_one, s3, cfg, key, cls, size): key for key, cls, size in items
+            }
             for done_n, fut in enumerate(as_completed(fut_to_key), 1):
                 outcome, code, msg, duration, reason = fut.result()
                 record(fut_to_key[fut], outcome, code, msg, duration, reason)
@@ -992,10 +1091,53 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+_WINDOWS_RESERVED = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_WINDOWS_INVALID_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
+
+
+def _validate_rel_key(rel: str) -> None:
+    """Reject keys that would escape the destination or break Windows paths."""
+    if not rel:
+        raise ValueError("chave mapeia para a raiz do destino")
+    if rel.endswith("/"):
+        raise ValueError("chave de pasta sem arquivo")
+    if rel.startswith(("/", "\\")):
+        raise ValueError("chave absoluta")
+    if re.match(r"^[A-Za-z]:", rel):
+        raise ValueError("chave com drive")
+    if "\\" in rel:
+        raise ValueError("chave com separador invertido")
+    segments = [segment for segment in rel.split("/") if segment not in ("", ".")]
+    if not segments:
+        raise ValueError("chave sem nome de arquivo")
+    if any(segment == ".." for segment in segments):
+        raise ValueError("chave com ..")
+    if sys.platform == "win32":
+        for segment in segments:
+            if segment.rstrip(" .") != segment:
+                raise ValueError("nome com ponto ou espaco final")
+            if segment.split(".", 1)[0].upper() in _WINDOWS_RESERVED:
+                raise ValueError("nome reservado do Windows")
+            if _WINDOWS_INVALID_CHARS.search(segment):
+                raise ValueError("caractere invalido no Windows")
+
+
 def local_path_for(key: str, dst_prefix: str, dest_root: Path) -> Path:
-    """Map a bucket key to its local download path, mirroring the prefix."""
+    """Map a bucket key to a local path, confined to ``dest_root``.
+
+    Raises ``ValueError`` for traversal, absolute/drive keys, backslash
+    separators and Windows-invalid names.
+    """
     rel = key[len(dst_prefix) :] if key.startswith(dst_prefix) else key
-    return dest_root / rel
+    _validate_rel_key(rel)
+    target = dest_root / rel
+    if not target.resolve().is_relative_to(dest_root.resolve()):
+        raise ValueError("caminho fora do destino")
+    return target
 
 
 def _parity_sample(items: dict[str, tuple[int, object]], limit: int = 50) -> str:
@@ -1103,56 +1245,109 @@ def cmd_parity(args: argparse.Namespace) -> int:
 
 
 def cmd_download(args: argparse.Namespace) -> int:
+    # The UI reads stdout live; a piped windowed exe buffers by default.
+    if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     cfg, logger, s3 = _setup(args)
     dest_root = Path(args.dest) if args.dest else Path(f"./restored-{cfg.serial}")
     specific: list[str] = list(args.key or [])
     prefix_filters: list[str] = []
+    root_only = False
     for raw in getattr(args, "prefix", None) or []:
-        rel = raw.strip("/")
-        for base in (cfg.dst_prefix.rstrip("/"), cfg.serial.strip("/")):
+        text = str(raw).strip()
+        rel = text.strip("/")
+        bases = [cfg.dst_prefix.rstrip("/")]
+        # The serial fallback exists only for the legacy <serial>/ layout; a
+        # generic root must not strip a folder that happens to equal the label.
+        if cfg.dst_prefix == f"{cfg.serial}/":
+            bases.append(cfg.serial.strip("/"))
+        for base in bases:
             if base and (rel == base or rel.startswith(f"{base}/")):
                 rel = rel[len(base) :].strip("/")
                 break
-        if rel:
-            prefix_filters.append(f"{cfg.dst_prefix}{rel}")
+        if not rel:
+            # The empty value is the UI's "(raiz)" row: direct children only.
+            # A non-empty value equal to the root selects the whole tree.
+            if not text:
+                root_only = True
+            continue
+        # Keep the trailing slash for folder-style values so "Images/" does
+        # not also match "Images2/..."; partial CLI prefixes keep old behavior.
+        suffix = "/" if text.endswith("/") else ""
+        prefix_filters.append(f"{cfg.dst_prefix}{rel}{suffix}")
     skip_head = bool(getattr(args, "skip_head", False))
     head_extra: dict[str, bool] = {"head_skipped": True} if skip_head else {}
+
+    def matches(key: str) -> bool:
+        rel_key = key[len(cfg.dst_prefix) :] if key.startswith(cfg.dst_prefix) else key
+        if root_only and "/" not in rel_key:
+            return True
+        if not prefix_filters:
+            return not root_only
+        return any(key.startswith(prefix) for prefix in prefix_filters)
 
     targets: list[str] = []
     if specific:
         targets = specific
         print(f"Chaves especificas: {len(targets)}")
     else:
-        print(f"Listando s3://{cfg.dst_bucket}/{cfg.dst_prefix} ...")
-        token = None
-        while True:
-            params: dict[str, object] = {
-                "Bucket": cfg.dst_bucket,
-                "Prefix": cfg.dst_prefix,
-                "MaxKeys": 1000,
-            }
-            if token:
-                params["ContinuationToken"] = token
-            page = s3.list_objects_v2(**params)  # type: ignore[arg-type]
-            for obj in page.get("Contents", []) or []:
-                if obj is None:
-                    continue
-                key = str(obj.get("Key", ""))
-                if key.endswith("/"):
-                    continue
-                targets.append(key)
+        scopes: list[str] = []
+        if root_only or not prefix_filters:
+            scopes.append(str(cfg.dst_prefix))
+        for prefix in prefix_filters:
+            if prefix not in scopes:
+                scopes.append(prefix)
+        print(f"Listando s3://{cfg.dst_bucket}/{cfg.dst_prefix} ...", flush=True)
+        seen: set[str] = set()
+        truncated = False
+        for scope_index, scope in enumerate(scopes):
+            token = None
+            while True:
+                params: dict[str, object] = {
+                    "Bucket": cfg.dst_bucket,
+                    "Prefix": scope,
+                    "MaxKeys": 1000,
+                }
+                if token:
+                    params["ContinuationToken"] = token
+                page = s3.list_objects_v2(**params)  # type: ignore[arg-type]
+                contents = [obj for obj in (page.get("Contents") or []) if obj is not None]
+                for index, obj in enumerate(contents):
+                    key = str(obj.get("Key", ""))
+                    if key.endswith("/") or key in seen or not matches(key):
+                        continue
+                    seen.add(key)
+                    targets.append(key)
+                    if len(targets) >= cfg.max_list:
+                        more_in_page = any(
+                            not str(rest.get("Key", "")).endswith("/")
+                            and str(rest.get("Key", "")) not in seen
+                            and matches(str(rest.get("Key", "")))
+                            for rest in contents[index + 1 :]
+                        )
+                        truncated = (
+                            more_in_page
+                            or bool(page.get("NextContinuationToken"))
+                            or scope_index + 1 < len(scopes)
+                        )
+                        break
                 if len(targets) >= cfg.max_list:
                     break
+                token = page.get("NextContinuationToken")
+                if not token:
+                    break
             if len(targets) >= cfg.max_list:
-                print(f"  (limite --max-list={cfg.max_list} atingido; use --max-list maior)")
                 break
-            token = page.get("NextContinuationToken")
-            if not token:
-                break
-    if prefix_filters:
-        targets = [key for key in targets if any(key.startswith(p) for p in prefix_filters)]
-        print(f"Filtro de prefixo: {len(prefix_filters)} -> {len(targets)} alvo(s)")
-    print(f"Alvos: {len(targets)}")
+        if truncated:
+            print(
+                f"BLOQUEADO - listagem cortada em --max-list={cfg.max_list}; "
+                "reduza a selecao ou aumente --max-list.",
+                flush=True,
+            )
+            return EXIT_BLOCKED
+        if prefix_filters or root_only:
+            print(f"Escopo: {len(scopes)} -> {len(targets)} alvo(s)", flush=True)
+    print(f"Alvos: {len(targets)}", flush=True)
     if not targets:
         print("Nada a baixar (nenhuma chave encontrada).")
         return EXIT_BLOCKED
@@ -1161,8 +1356,29 @@ def cmd_download(args: argparse.Namespace) -> int:
         dest_root.mkdir(parents=True, exist_ok=True)
     ok = skip = fail = 0
     total_bytes = 0
+    progress_every = 1 if len(targets) <= 100 else 50
+
+    def emit_progress() -> None:
+        if (ok + skip + fail) % progress_every == 0:
+            print(f"DOWNLOAD: baixados={ok} pulados={skip} falhas={fail}", flush=True)
+
     for key in targets:
         res = f"s3://{cfg.dst_bucket}/{key}"
+        try:
+            local = local_path_for(key, cfg.dst_prefix, dest_root)
+        except ValueError as exc:
+            logger.log(
+                "ERROR",
+                "download",
+                "s3:GetObject",
+                res,
+                "fail",
+                "LocalPathError",
+                str(exc),
+            )
+            fail += 1
+            emit_progress()
+            continue
         if skip_head:
             state, head = "none", {"StorageClass": "STANDARD"}
             herr = None
@@ -1172,6 +1388,7 @@ def cmd_download(args: argparse.Namespace) -> int:
             code, msg = herr
             logger.log("ERROR", "download", "s3:HeadObject", res, "fail", code, msg)
             fail += 1
+            emit_progress()
             continue
         storage_class = str((head or {}).get("StorageClass") or "STANDARD")
         if not is_downloadable(storage_class, state):
@@ -1191,8 +1408,8 @@ def cmd_download(args: argparse.Namespace) -> int:
                 },
             )
             skip += 1
+            emit_progress()
             continue
-        local = local_path_for(key, cfg.dst_prefix, dest_root)
         if cfg.dry_run:
             logger.log(
                 "INFO",
@@ -1220,6 +1437,7 @@ def cmd_download(args: argparse.Namespace) -> int:
                     extra={**head_extra, "local_path": str(local)},
                 )
                 fail += 1
+                emit_progress()
                 continue
             try:
                 size = local.stat().st_size
@@ -1236,6 +1454,7 @@ def cmd_download(args: argparse.Namespace) -> int:
                     extra={**head_extra, "local_path": str(local)},
                 )
                 fail += 1
+                emit_progress()
                 continue
             logger.log(
                 "INFO",
@@ -1248,11 +1467,11 @@ def cmd_download(args: argparse.Namespace) -> int:
             )
             ok += 1
             total_bytes += size
-        if (ok + skip + fail) % 50 == 0:
-            print(f"  ... baixados={ok} pulados={skip} falhas={fail}")
+        emit_progress()
     print(
         f"\nDOWNLOAD: baixados={ok} pulados={skip} falhas={fail} "
-        f"({total_bytes / 1e9:.2f} GB) -> {dest_root}"
+        f"({total_bytes / 1e9:.2f} GB) -> {dest_root}",
+        flush=True,
     )
     if fail:
         verdict = f"Falhas - ver trilha. Destino parcial em {dest_root}."
@@ -1271,7 +1490,7 @@ def cmd_download(args: argparse.Namespace) -> int:
         [("Resultado", verdict)],
         verdict=verdict,
     )
-    print(f"Relatorio: {path}\nTrilha: logs/{cfg.run_id}.jsonl")
+    print(f"Relatorio: {path}\nTrilha: logs/{cfg.run_id}.jsonl", flush=True)
     return code_out
 
 

@@ -72,6 +72,9 @@ Só siga quando `status` disser
 `restaurados=N em_andamento=0` sozinho não basta: `nao_solicitados` ou
 `falhas` também bloqueiam o `copy` (mesmo gate do `auto`, seção 10).
 
+Se o censo passar de `--max-list`, `restore` e `copy` bloqueiam (exit 2) em vez
+de processar um subconjunto; suba o `--max-list` e rode de novo.
+
 ## 4. Copiar para o public
 
 ```bash
@@ -125,9 +128,10 @@ uv run python -m s3_glacier_restore download --serial <SERIAL> --profile <nome> 
 uv run python -m s3_glacier_restore download --serial <SERIAL> --profile <nome> --dest ./x --dry-run --max-list 700000
 ```
 
-Sem `--max-list`, o `download` isolado para em 20000 objetos — insuficiente para
-um serial com centenas de milhares de chaves. O comando em
-`handoff/<SERIAL>-download.txt` já inclui o `--max-list` do `auto`.
+Sem `--max-list`, o `download` isolado bloqueia quando a listagem passa de 20000
+objetos (`BLOQUEADO`, exit 2) — insuficiente para um serial com centenas de
+milhares de chaves. O comando em `handoff/<SERIAL>-download.txt` já inclui o
+`--max-list` do `auto`.
 
 O `download` espelha a estrutura do prefixo, pula arquivados (`skip`) e registra
 o tamanho do arquivo baixado em `extra.bytes` no JSONL — não há comparação com
@@ -289,15 +293,18 @@ Se o comando parecer não executar, confira os argumentos extras: o exe encaminh
    é gravado em arquivo, log ou relatório, e o campo é limpo ao iniciar o download.
 
 2. Preencher **destino** (`s3://bucket/prefixo/`) e **etiqueta** (opcional,
-   inferida do prefixo) → **Validar**. A lista de pastas
-   vem de `ListObjectsV2` com delimitador `/`, direto do S3.
+   inferida do prefixo; só nomeia a trilha/relatório e **não** altera o escopo do
+   download — o prefixo do destino é sempre respeitado) → **Validar**. A lista de
+   pastas vem de `ListObjectsV2` com delimitador `/`, direto do S3.
 3. Selecionar **tudo** ou pastas específicas → **Continuar**. Antes de liberar o
    download, o exe faz HEAD amostral de 5 objetos por pasta selecionada.
 4. Para testar um arquivo antes de liberar o restante, escolha uma pasta pequena
    (de preferência com 1 arquivo) e conclua o download; depois repita com o resto.
 5. Escolher a pasta local → **Verificar espaço** → **Iniciar download**. A UI exige 10% de
    margem sobre o somatório das pastas selecionadas. Mesclagem: pastas iguais são
-   mescladas, arquivos iguais sobrescritos, nada é apagado.
+   mescladas, arquivos iguais sobrescritos, nada é apagado. O andamento mostra a
+   listagem e cada arquivo baixado; em pastas grandes a listagem inicial pode levar
+   alguns minutos antes do primeiro arquivo.
 
 Trilha e relatório do download ficam em `%LOCALAPPDATA%\s3-glacier-restore\logs\`
 e `reports\`. A porta da UI está em `%LOCALAPPDATA%\s3-glacier-restore\ui.port`.

@@ -31,10 +31,6 @@ def is_archived(storage_class: str) -> bool:
     return storage_class in ARCHIVED_CLASSES
 
 
-def is_folder_marker(storage_class: str) -> bool:
-    return storage_class == FOLDER_MARKER
-
-
 @dataclass
 class S3ObjectRef:
     key: str

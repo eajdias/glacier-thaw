@@ -624,6 +624,7 @@
       <button type="button" class="secondary" id="client-back-mode">Voltar</button>
       <button type="button" id="client-validate">Validar e listar pastas</button>
     </div>
+    <p id="client-credentials-status" class="status-line" role="status" aria-live="polite"></p>
     <p id="client-credentials-error" class="error" role="alert" aria-live="polite"></p>
   </section>
 
@@ -753,7 +754,8 @@ const themeToggle = $("theme-toggle");
 const themeQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 const state = {
   block: "", dst: "", label: "", region: "", prefixes: [], selected: [],
-  totalBytes: 0, totalObjects: 0, runId: "", pollDelay: 1000, consumer: "client"
+  totalBytes: 0, totalObjects: 0, runId: "", pollDelay: 1000, consumer: "client",
+  adminToken: ""
 };
 
 function storedTheme() {
@@ -796,6 +798,32 @@ function setStatus(id, message, kind) {
   el.className = kind ? `status-line ${kind}` : "status-line";
 }
 
+let credentialsProgressTimer = null;
+
+function startCredentialsProgress(message) {
+  const button = $("client-validate");
+  const started = Date.now();
+  button.disabled = true;
+  $("client-back-mode").disabled = true;
+  if (credentialsProgressTimer !== null) clearInterval(credentialsProgressTimer);
+  const render = () => {
+    const seconds = Math.floor((Date.now() - started) / 1000);
+    setStatus("client-credentials-status", `${message} ${seconds}s`);
+  };
+  render();
+  credentialsProgressTimer = setInterval(render, 1000);
+}
+
+function stopCredentialsProgress() {
+  if (credentialsProgressTimer !== null) {
+    clearInterval(credentialsProgressTimer);
+    credentialsProgressTimer = null;
+  }
+  $("client-validate").disabled = false;
+  $("client-back-mode").disabled = false;
+  setStatus("client-credentials-status", "");
+}
+
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (ch) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
@@ -810,15 +838,15 @@ function formatBytes(value) {
   return `${size.toFixed(index ? 1 : 0)} ${units[index]}`;
 }
 
-async function api(path, body) {
+async function api(path, body, headers = {}) {
   const response = await fetch(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body)
   });
   let data = {};
   try { data = await response.json(); } catch (_) { data = {}; }
-  if (!response.ok || data.ok === false) {
+  if (!response.ok) {
     const detail = (data.errors || []).join("; ") || data.error || `HTTP ${response.status}`;
     const failure = new Error(detail);
     failure.data = data;
@@ -881,7 +909,9 @@ async function runAdminCommand(command) {
   const extra = $("admin-extra").value.trim();
   if (extra) args.push(...extra.split(/\s+/));
   try {
-    const result = await api("/api/admin/run", { command, args });
+    const result = await api("/api/admin/run", { command, args }, {
+      "X-Admin-Token": state.adminToken
+    });
     state.consumer = "admin";
     state.runId = result.run_id;
     state.pollDelay = 1000;
@@ -908,7 +938,9 @@ async function changeAdminPassword(event) {
     return;
   }
   try {
-    await api("/api/admin/password", { password, confirm });
+    await api("/api/admin/password", { password, confirm }, {
+      "X-Admin-Token": state.adminToken
+    });
     $("admin-new-password").value = "";
     $("admin-confirm-password").value = "";
     setStatus("admin-password-message", "Senha alterada. Use a nova senha no próximo acesso.", "ok");
@@ -932,11 +964,13 @@ async function validateCredentials() {
     setError("client-credentials-error", "Informe o destino (s3://bucket/prefixo/).");
     return;
   }
+  startCredentialsProgress("Validando credenciais…");
   try {
     const valid = await api("/api/validate-credentials", {
       block: state.block, dst: state.dst, label: state.label
     });
     state.region = valid.region || "";
+    startCredentialsProgress("Listando pastas… isso pode levar alguns minutos.");
     const listing = await api("/api/list-prefixes", {
       block: state.block, dst: state.dst, label: state.label
     });
@@ -947,6 +981,8 @@ async function validateCredentials() {
     show("client-selection");
   } catch (error) {
     setError("client-credentials-error", error.message);
+  } finally {
+    stopCredentialsProgress();
   }
 }
 
@@ -1053,11 +1089,23 @@ async function checkDestination() {
 }
 
 async function pickFolder() {
+  const button = $("pick-folder");
+  button.disabled = true;
+  setError("destination-error", "");
+  $("space-info").textContent = "Abrindo seletor de pasta…";
   try {
     const result = await api("/api/pick-folder", {});
-    if (result.path) $("dest-path").value = result.path;
+    if (result.path) {
+      $("dest-path").value = result.path;
+      $("space-info").textContent = `Pasta selecionada: ${result.path}`;
+    } else {
+      $("space-info").textContent = "";
+    }
   } catch (error) {
+    $("space-info").textContent = "";
     setError("destination-error", error.message);
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -1183,14 +1231,15 @@ function bind() {
   applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light");
   $("choose-admin").addEventListener("click", () => show("admin-login"));
   $("choose-client").addEventListener("click", () => show("client-credentials"));
-  $("admin-back-mode").addEventListener("click", () => { resetAdminPasswordForm(); show("mode"); });
-  $("admin-exit").addEventListener("click", () => { resetAdminPasswordForm(); show("mode"); });
+  $("admin-back-mode").addEventListener("click", () => { resetAdminPasswordForm(); state.adminToken = ""; show("mode"); });
+  $("admin-exit").addEventListener("click", () => { resetAdminPasswordForm(); state.adminToken = ""; show("mode"); });
   $("admin-password-form").addEventListener("submit", changeAdminPassword);
   $("admin-login-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     try {
       const result = await api("/api/admin/unlock", { password: $("admin-password").value });
       if (!result.ok) throw new Error("Senha incorreta.");
+      state.adminToken = String(result.token || "");
       $("admin-password").value = "";
       resetAdminPasswordForm();
       renderAdminCards();

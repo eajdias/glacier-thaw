@@ -132,6 +132,7 @@ def test_child_env_drops_local_profile_and_credential_overrides(
     access, secret, _ = _credentials()
     assert env["AWS_ACCESS_KEY_ID"] == access
     assert env["AWS_SECRET_ACCESS_KEY"] == secret
+    assert env["PYTHONUNBUFFERED"] == "1"
     assert env["APP_DATA_KEEP"] == "mantido"
     for key in overrides:
         assert key not in env
@@ -217,7 +218,12 @@ def test_start_download_spawns_without_credentials_in_argv(
     assert isinstance(cmd, list)
     assert isinstance(env, dict)
     assert all(access not in arg and secret not in arg for arg in cmd)
-    assert "--skip-head" in cmd
+    assert "--skip-head" not in cmd
+    from s3_glacier_restore.ui.child import build_parser
+
+    parsed = build_parser().parse_args(cmd[2:])
+    assert parsed.cmd == "download"
+    assert parsed.dest == str(tmp_path / "out")
     assert cmd[cmd.index("--max-list") + 1] == "700000"
     assert cmd[cmd.index("--label") + 1] == SERIAL
     assert cmd[cmd.index("--root") + 1] == f"{SERIAL}/"
@@ -370,3 +376,18 @@ def test_cancel_keeps_cancelled_status(monkeypatch: pytest.MonkeyPatch, tmp_path
 
     assert progress["status"] == "cancelled"
     assert progress["exit_code"] == -15
+
+
+def test_prune_finished_runs_keeps_latest(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner, "_RUNS", {})
+    total = runner._MAX_FINISHED_RUNS + 3
+    for index in range(total):
+        runner._RUNS[f"run-{index}"] = {"status": "done", "started": float(index)}
+
+    runner._prune_finished_runs()
+
+    assert len(runner._RUNS) == runner._MAX_FINISHED_RUNS
+    assert "run-0" not in runner._RUNS
+    assert "run-2" not in runner._RUNS
+    assert "run-3" in runner._RUNS
+    assert f"run-{total - 1}" in runner._RUNS
