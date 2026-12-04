@@ -420,7 +420,11 @@ def _head_spy(monkeypatch: pytest.MonkeyPatch, calls: list[str]) -> None:
     monkeypatch.setattr("s3_glacier_restore.cli.head_restore_state", spy)
 
 
-def test_download_prefix_filters_keys(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_download_prefix_filters_keys(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     s3 = _DownloadS3()
     args = _download_args(tmp_path, prefix=["Images/"])
     _stub_download_setup(monkeypatch, tmp_path, s3, args)
@@ -435,6 +439,9 @@ def test_download_prefix_filters_keys(monkeypatch: pytest.MonkeyPatch, tmp_path)
         "1234-5678-90/Images/sub/b.png",
     ]
     assert (tmp_path / "out" / "Images" / "sub" / "b.png").exists()
+    out = capsys.readouterr().out
+    assert "DOWNLOAD: baixados=1 pulados=0 falhas=0" in out
+    assert "DOWNLOAD: baixados=2 pulados=0 falhas=0" in out
 
 
 def test_download_prefix_accepts_serial_prefixed_value(

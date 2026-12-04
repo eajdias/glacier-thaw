@@ -58,6 +58,7 @@ def _child_env(block: str, region: str = "") -> dict[str, str]:
     for key in _CHILD_CREDENTIAL_OVERRIDES:
         env.pop(key, None)
     env.update(creds.as_child_env())
+    env["PYTHONUNBUFFERED"] = "1"
     if region:
         env["AWS_DEFAULT_REGION"] = region
     del creds
@@ -285,7 +286,6 @@ def start_download(
         dest,
         "--run-id",
         run_id,
-        "--skip-head",
     ]
     for prefix in prefixes:
         cmd.extend(["--prefix", prefix])

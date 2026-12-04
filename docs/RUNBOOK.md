@@ -297,7 +297,9 @@ Se o comando parecer não executar, confira os argumentos extras: o exe encaminh
    (de preferência com 1 arquivo) e conclua o download; depois repita com o resto.
 5. Escolher a pasta local → **Verificar espaço** → **Iniciar download**. A UI exige 10% de
    margem sobre o somatório das pastas selecionadas. Mesclagem: pastas iguais são
-   mescladas, arquivos iguais sobrescritos, nada é apagado.
+   mescladas, arquivos iguais sobrescritos, nada é apagado. O andamento mostra a
+   listagem e cada arquivo baixado; em pastas grandes a listagem inicial pode levar
+   alguns minutos antes do primeiro arquivo.
 
 Trilha e relatório do download ficam em `%LOCALAPPDATA%\s3-glacier-restore\logs\`
 e `reports\`. A porta da UI está em `%LOCALAPPDATA%\s3-glacier-restore\ui.port`.

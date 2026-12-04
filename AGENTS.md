@@ -89,6 +89,13 @@ in code, logs, reports or commit — grep for `AKIA|Secret|password` before comm
   OS-assigned ephemeral port and writes the real one to `ui.port`. Never test
   startup by assuming a fixed port; read the file. A total bind failure shows a
   message box and writes `ui-error.log` (the windowed exe has no console).
+- **`__child download` argv must match `ui.child.build_parser`.** The runner
+  once passed `--skip-head`, which the child parser rejects, so every UI
+  download failed instantly with argparse exit 2. `test_ui_runner` parses the
+  exact spawned argv as a regression guard; add flags on both sides together.
+- **A frozen windowed child buffers piped stdout.** `cmd_download` enables line
+  buffering and flushes progress lines; without it the UI sits at 0% and shows
+  no lines until the process exits, even though files are downloading.
 - **PowerShell wrappers:** a function that writes to the output stream and then
   `return $code` returns ALL accumulated output, not just the exit code —
   `$rc -ne 0` then fires a false abort after a successful step. Run the native

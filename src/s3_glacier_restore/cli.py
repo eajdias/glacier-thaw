@@ -1103,6 +1103,9 @@ def cmd_parity(args: argparse.Namespace) -> int:
 
 
 def cmd_download(args: argparse.Namespace) -> int:
+    # The UI reads stdout live; a piped windowed exe buffers by default.
+    if sys.stdout is not None and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     cfg, logger, s3 = _setup(args)
     dest_root = Path(args.dest) if args.dest else Path(f"./restored-{cfg.serial}")
     specific: list[str] = list(args.key or [])
@@ -1123,7 +1126,7 @@ def cmd_download(args: argparse.Namespace) -> int:
         targets = specific
         print(f"Chaves especificas: {len(targets)}")
     else:
-        print(f"Listando s3://{cfg.dst_bucket}/{cfg.dst_prefix} ...")
+        print(f"Listando s3://{cfg.dst_bucket}/{cfg.dst_prefix} ...", flush=True)
         token = None
         while True:
             params: dict[str, object] = {
@@ -1144,15 +1147,18 @@ def cmd_download(args: argparse.Namespace) -> int:
                 if len(targets) >= cfg.max_list:
                     break
             if len(targets) >= cfg.max_list:
-                print(f"  (limite --max-list={cfg.max_list} atingido; use --max-list maior)")
+                print(
+                    f"  (limite --max-list={cfg.max_list} atingido; use --max-list maior)",
+                    flush=True,
+                )
                 break
             token = page.get("NextContinuationToken")
             if not token:
                 break
     if prefix_filters:
         targets = [key for key in targets if any(key.startswith(p) for p in prefix_filters)]
-        print(f"Filtro de prefixo: {len(prefix_filters)} -> {len(targets)} alvo(s)")
-    print(f"Alvos: {len(targets)}")
+        print(f"Filtro de prefixo: {len(prefix_filters)} -> {len(targets)} alvo(s)", flush=True)
+    print(f"Alvos: {len(targets)}", flush=True)
     if not targets:
         print("Nada a baixar (nenhuma chave encontrada).")
         return EXIT_BLOCKED
@@ -1161,6 +1167,7 @@ def cmd_download(args: argparse.Namespace) -> int:
         dest_root.mkdir(parents=True, exist_ok=True)
     ok = skip = fail = 0
     total_bytes = 0
+    progress_every = 1 if len(targets) <= 100 else 50
     for key in targets:
         res = f"s3://{cfg.dst_bucket}/{key}"
         if skip_head:
@@ -1248,11 +1255,12 @@ def cmd_download(args: argparse.Namespace) -> int:
             )
             ok += 1
             total_bytes += size
-        if (ok + skip + fail) % 50 == 0:
-            print(f"  ... baixados={ok} pulados={skip} falhas={fail}")
+        if (ok + skip + fail) % progress_every == 0:
+            print(f"DOWNLOAD: baixados={ok} pulados={skip} falhas={fail}", flush=True)
     print(
         f"\nDOWNLOAD: baixados={ok} pulados={skip} falhas={fail} "
-        f"({total_bytes / 1e9:.2f} GB) -> {dest_root}"
+        f"({total_bytes / 1e9:.2f} GB) -> {dest_root}",
+        flush=True,
     )
     if fail:
         verdict = f"Falhas - ver trilha. Destino parcial em {dest_root}."
@@ -1271,7 +1279,7 @@ def cmd_download(args: argparse.Namespace) -> int:
         [("Resultado", verdict)],
         verdict=verdict,
     )
-    print(f"Relatorio: {path}\nTrilha: logs/{cfg.run_id}.jsonl")
+    print(f"Relatorio: {path}\nTrilha: logs/{cfg.run_id}.jsonl", flush=True)
     return code_out
 
 

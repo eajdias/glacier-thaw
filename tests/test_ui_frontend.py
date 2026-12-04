@@ -99,6 +99,20 @@ def test_progressbar_has_aria_value() -> None:
     assert 'aria-valuenow="' in match.group(0)
 
 
+def test_validate_credentials_shows_progress_while_listing() -> None:
+    html = _html()
+    assert 'id="client-credentials-status"' in html
+    assert "startCredentialsProgress" in html
+    assert "stopCredentialsProgress" in html
+    validate = html[
+        html.index("async function validateCredentials") : html.index("function renderPrefixes")
+    ]
+    assert validate.index("Validando credenciais") < validate.index('"/api/validate-credentials"')
+    assert validate.index("Listando pastas") < validate.index('"/api/list-prefixes"')
+    assert "finally" in validate
+    assert "stopCredentialsProgress();" in validate
+
+
 def test_credentials_are_cleared_after_download_response() -> None:
     html = _html()
     index = html.index('"/api/download"')

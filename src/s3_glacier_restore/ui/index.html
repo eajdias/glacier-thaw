@@ -624,6 +624,7 @@
       <button type="button" class="secondary" id="client-back-mode">Voltar</button>
       <button type="button" id="client-validate">Validar e listar pastas</button>
     </div>
+    <p id="client-credentials-status" class="status-line" role="status" aria-live="polite"></p>
     <p id="client-credentials-error" class="error" role="alert" aria-live="polite"></p>
   </section>
 
@@ -796,6 +797,32 @@ function setStatus(id, message, kind) {
   el.className = kind ? `status-line ${kind}` : "status-line";
 }
 
+let credentialsProgressTimer = null;
+
+function startCredentialsProgress(message) {
+  const button = $("client-validate");
+  const started = Date.now();
+  button.disabled = true;
+  $("client-back-mode").disabled = true;
+  if (credentialsProgressTimer !== null) clearInterval(credentialsProgressTimer);
+  const render = () => {
+    const seconds = Math.floor((Date.now() - started) / 1000);
+    setStatus("client-credentials-status", `${message} ${seconds}s`);
+  };
+  render();
+  credentialsProgressTimer = setInterval(render, 1000);
+}
+
+function stopCredentialsProgress() {
+  if (credentialsProgressTimer !== null) {
+    clearInterval(credentialsProgressTimer);
+    credentialsProgressTimer = null;
+  }
+  $("client-validate").disabled = false;
+  $("client-back-mode").disabled = false;
+  setStatus("client-credentials-status", "");
+}
+
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (ch) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
@@ -932,11 +959,13 @@ async function validateCredentials() {
     setError("client-credentials-error", "Informe o destino (s3://bucket/prefixo/).");
     return;
   }
+  startCredentialsProgress("Validando credenciais…");
   try {
     const valid = await api("/api/validate-credentials", {
       block: state.block, dst: state.dst, label: state.label
     });
     state.region = valid.region || "";
+    startCredentialsProgress("Listando pastas… isso pode levar alguns minutos.");
     const listing = await api("/api/list-prefixes", {
       block: state.block, dst: state.dst, label: state.label
     });
@@ -947,6 +976,8 @@ async function validateCredentials() {
     show("client-selection");
   } catch (error) {
     setError("client-credentials-error", error.message);
+  } finally {
+    stopCredentialsProgress();
   }
 }
 
