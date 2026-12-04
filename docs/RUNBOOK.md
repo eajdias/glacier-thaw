@@ -302,6 +302,12 @@ Se o comando parecer não executar, confira os argumentos extras: o exe encaminh
 Trilha e relatório do download ficam em `%LOCALAPPDATA%\s3-glacier-restore\logs\`
 e `reports\`. A porta da UI está em `%LOCALAPPDATA%\s3-glacier-restore\ui.port`.
 
+Se o Windows reservar a faixa 8765–8775 (Hyper-V/WSL reserva blocos de portas
+dinâmicas), o exe tenta a faixa e cai automaticamente para uma porta efêmera
+livre; o `ui.port` guarda a porta real. Se nem a efêmera puder ser aberta, o exe
+mostra um aviso e grava o motivo em `ui-error.log` no mesmo diretório — antes ele
+saía sem nenhuma mensagem.
+
 ### 11.4 Cancelamento e retomada
 
 O botão **Cancelar** termina o processo filho; o progresso parcial permanece no
