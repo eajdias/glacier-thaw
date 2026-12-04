@@ -444,6 +444,46 @@ def test_entry_reuses_healthy_instance(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert opened == ["http://127.0.0.1:1/"]
 
 
+def test_pick_folder_returns_selected_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(server.picker, "pick_folder", lambda: str(tmp_path))
+    with _running(FakeRunner(), tmp_path) as (port, _):
+        status, payload, _ = _request(port, "POST", "/api/pick-folder", {})
+
+    assert status == 200
+    assert payload == {"ok": True, "path": str(tmp_path)}
+
+
+def test_pick_folder_returns_null_on_cancel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(server.picker, "pick_folder", lambda: None)
+    with _running(FakeRunner(), tmp_path) as (port, _):
+        status, payload, _ = _request(port, "POST", "/api/pick-folder", {})
+
+    assert status == 200
+    assert payload == {"ok": True, "path": None}
+
+
+def test_internal_error_is_logged_without_the_request_body(tmp_path: Path) -> None:
+    class BoomRunner(FakeRunner):
+        def list_prefixes(self, block: str, dst: str, label: str) -> dict[str, object]:
+            raise RuntimeError("boom")
+
+    with _running(BoomRunner(), tmp_path) as (port, _):
+        status, payload, _ = _request(
+            port,
+            "POST",
+            "/api/list-prefixes",
+            {"block": _block(), "dst": DST, "label": SERIAL},
+        )
+
+    assert status == 500
+    assert payload["ok"] is False
+    log = (tmp_path / "ui.log").read_text(encoding="utf-8")
+    assert "RuntimeError: boom" in log
+    assert "0" * 40 not in log
+
+
 def test_serve_falls_back_to_ephemeral_port_when_range_is_reserved(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

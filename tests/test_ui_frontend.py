@@ -188,6 +188,16 @@ def test_api_only_raises_on_http_error() -> None:
     assert "data.ok === false" not in api
 
 
+def test_pick_folder_shows_feedback() -> None:
+    html = _html()
+    pick = html[
+        html.index("async function pickFolder") : html.index("async function startDownload")
+    ]
+    assert "Abrindo seletor de pasta" in pick
+    assert "button.disabled = true" in pick
+    assert "Pasta selecionada" in pick
+
+
 def _dark_tokens() -> dict[str, str]:
     block = re.search(r':root\[data-theme="dark"\]\s*\{(.*?)\n  \}', _html(), re.DOTALL)
     assert block is not None, "bloco do tema escuro ausente"

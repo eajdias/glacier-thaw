@@ -9,6 +9,7 @@ import os
 import secrets
 import shutil
 import sys
+import traceback
 import webbrowser
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -221,6 +222,19 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _log_exception(self) -> None:
+        """Persist unexpected 500s (stack only; never the request body)."""
+        path = self.ui.appdata / "ui.log"
+        try:
+            if path.exists() and path.stat().st_size > 1_000_000:
+                path.replace(path.with_name("ui.log.1"))
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(f"{datetime.now(UTC).isoformat()} {self.command} {self.path}\n")
+                fh.write(traceback.format_exc())
+                fh.write("\n")
+        except OSError:
+            pass
+
     def _host_ok(self) -> bool:
         host = self.headers.get("Host", "")
         parsed = urlsplit(f"//{host}")
@@ -336,6 +350,7 @@ class UIRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": str(exc)})
             return
         except Exception:
+            self._log_exception()
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "erro interno"}
             )
@@ -396,7 +411,7 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 str(body.get("path", "")), int(body.get("required_bytes", 0))
             )
         if path == "/api/pick-folder":
-            return HTTPStatus.OK, {"path": picker.pick_folder()}
+            return HTTPStatus.OK, {"ok": True, "path": picker.pick_folder()}
         if path == "/api/download":
             dest = str(body.get("dest", ""))
             required = int(body.get("required_bytes", 0))

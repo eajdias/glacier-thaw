@@ -1089,11 +1089,23 @@ async function checkDestination() {
 }
 
 async function pickFolder() {
+  const button = $("pick-folder");
+  button.disabled = true;
+  setError("destination-error", "");
+  $("space-info").textContent = "Abrindo seletor de pasta…";
   try {
     const result = await api("/api/pick-folder", {});
-    if (result.path) $("dest-path").value = result.path;
+    if (result.path) {
+      $("dest-path").value = result.path;
+      $("space-info").textContent = `Pasta selecionada: ${result.path}`;
+    } else {
+      $("space-info").textContent = "";
+    }
   } catch (error) {
+    $("space-info").textContent = "";
     setError("destination-error", error.message);
+  } finally {
+    button.disabled = false;
   }
 }
 

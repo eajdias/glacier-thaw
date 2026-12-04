@@ -86,6 +86,11 @@ in code, logs, reports or commit — grep for `AKIA|Secret|password` before comm
 - **CopyObject stops at 5 GB.** `_copy_one` switches to multipart
   (`create_multipart_upload` + `upload_part_copy` + `complete_multipart_upload`)
   above 5 GB; keep the branch when refactoring copy. Abort the upload on failure.
+- **The folder picker must be native on Windows.** Tkinter in a
+  `ThreadingHTTPServer` worker of a windowed PyInstaller build fails and the
+  endpoint returns `erro interno`; `picker.py` uses `SHBrowseForFolderW` with
+  per-thread COM init/cleanup. Keep the Tk fallback only for non-Windows.
+  Unexpected 500s are appended to `<appdata>/ui.log` (stack only, never the body).
 - **DataSync ARN validation runs before IAM.** A probe with a malformed ARN
   returns `InvalidRequestException` (regex) even without permission. To test
   IAM, use a well-formed but nonexistent ARN and read `AccessDenied` vs
