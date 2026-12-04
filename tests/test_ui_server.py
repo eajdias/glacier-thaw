@@ -296,3 +296,64 @@ def test_download_starts_child_and_progress_is_available(tmp_path: Path) -> None
     assert progress_status == 200
     assert progress["downloaded"] == 2
     assert progress["exit_code"] == 0
+
+
+def test_serve_falls_back_to_ephemeral_port_when_range_is_reserved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Windows can reserve the whole 8765-8775 range (Hyper-V/WSL)."""
+
+    attempts: list[int] = []
+
+    class FakeServer:
+        server_address = ("127.0.0.1", 40222)
+
+        def serve_forever(self) -> None:
+            raise KeyboardInterrupt
+
+        def server_close(self) -> None:
+            pass
+
+    def fake_build(
+        appdata_dir: Path | None = None,
+        port: int = 8765,
+        runner: object | None = None,
+    ) -> FakeServer:
+        attempts.append(port)
+        if port != 0:
+            raise OSError(10013, "acesso proibido")
+        return FakeServer()
+
+    opened: list[str] = []
+    monkeypatch.setattr(server, "build_server", fake_build)
+    monkeypatch.setattr(server.webbrowser, "open", lambda url: opened.append(url) or True)
+
+    rc = server.serve(appdata_dir=tmp_path)
+
+    assert rc == 0
+    assert attempts[:11] == list(range(8765, 8776))
+    assert attempts[-1] == 0
+    assert (tmp_path / "ui.port").read_text(encoding="ascii") == "40222"
+    assert opened == ["http://127.0.0.1:40222/"]
+
+
+def test_serve_reports_visible_error_when_no_port_can_bind(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    messages: list[str] = []
+
+    def fake_build(**kwargs: object) -> object:
+        raise OSError(10013, "acesso proibido")
+
+    monkeypatch.setattr(server, "build_server", fake_build)
+    monkeypatch.setattr(server, "_notify_startup_error", messages.append)
+    (tmp_path / "ui.port").write_text("8765", encoding="ascii")
+
+    rc = server.serve(appdata_dir=tmp_path)
+
+    assert rc == 2
+    assert len(messages) == 1
+    assert "interface" in messages[0].lower()
+    assert not (tmp_path / "ui.port").exists()
+    log = (tmp_path / "ui-error.log").read_text(encoding="utf-8")
+    assert "10013" in log

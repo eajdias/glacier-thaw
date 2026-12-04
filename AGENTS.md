@@ -84,6 +84,11 @@ in code, logs, reports or commit — grep for `AKIA|Secret|password` before comm
   `auto`; a run that exhausts `--max-polls` during `wait` stays at `wait` and
   skips the initial grace period on resume. `--force` is the only path that
   restarts from scratch. Defaults: `--wait-seconds 1800`, `--max-polls 60`.
+- **The UI port range is not guaranteed.** Windows/Hyper-V can reserve
+  8765-8775 (WSAEACCES 10013 on every bind), so `serve` falls back to an
+  OS-assigned ephemeral port and writes the real one to `ui.port`. Never test
+  startup by assuming a fixed port; read the file. A total bind failure shows a
+  message box and writes `ui-error.log` (the windowed exe has no console).
 - **PowerShell wrappers:** a function that writes to the output stream and then
   `return $code` returns ALL accumulated output, not just the exit code —
   `$rc -ne 0` then fires a false abort after a successful step. Run the native

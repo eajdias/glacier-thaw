@@ -8,6 +8,7 @@ import shutil
 import sys
 import webbrowser
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -88,27 +89,65 @@ def build_server(
 
 
 def serve(appdata_dir: Path | None = None, port: int = 8765) -> int:
-    """Bind the first free port in 8765-8775, open the browser and block."""
+    """Bind a free loopback port, open the browser and block.
+
+    The preferred range is only a convenience: Windows (Hyper-V/WSL) can reserve
+    it entirely, making every bind fail with WSAEACCES (10013). In that case fall
+    back to an OS-assigned ephemeral port instead of exiting silently.
+    """
     appdata = Path(appdata_dir) if appdata_dir else _default_appdata()
     appdata.mkdir(parents=True, exist_ok=True)
-    for candidate in range(port, 8776):
+    candidates = [*list(range(port, port + 11)), 0] if port > 0 else [0]
+    httpd: UIServer | None = None
+    last_error: OSError | None = None
+    for candidate in candidates:
         try:
             httpd = build_server(appdata_dir=appdata, port=candidate)
-        except OSError:
-            continue
-        (appdata / "ui.port").write_text(str(candidate), encoding="ascii")
-        url = f"http://127.0.0.1:{candidate}/"
-        webbrowser.open(url)
-        print(f"UI: {url}")
+            break
+        except OSError as exc:
+            last_error = exc
+    if httpd is None:
+        (appdata / "ui.port").unlink(missing_ok=True)
+        code = getattr(last_error, "winerror", None) or getattr(last_error, "errno", "?")
+        detail = f"{code}: {getattr(last_error, 'strerror', '') or last_error}"
+        log_path = appdata / "ui-error.log"
+        log_path.write_text(
+            f"{datetime.now(UTC).isoformat()} {detail}\n",
+            encoding="utf-8",
+        )
+        _notify_startup_error(
+            "Nao foi possivel abrir a interface do S3 Glacier Restore. "
+            "Feche outros programas que usam portas de rede e tente novamente. "
+            f"Detalhes: {log_path}"
+        )
+        return 2
+    (appdata / "ui-error.log").unlink(missing_ok=True)
+    actual = int(httpd.server_address[1])
+    (appdata / "ui.port").write_text(str(actual), encoding="ascii")
+    url = f"http://127.0.0.1:{actual}/"
+    if not webbrowser.open(url):
+        _notify_startup_error(f"Abra a interface manualmente no navegador: {url}")
+    print(f"UI: {url}")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0
+
+
+def _notify_startup_error(message: str) -> None:
+    """Surface startup failures in the windowed exe, which has no console."""
+    if sys.platform == "win32":
         try:
-            httpd.serve_forever()
-        except KeyboardInterrupt:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(None, message, "S3 Glacier Restore", 0x10)
+            return
+        except Exception:
             pass
-        finally:
-            httpd.server_close()
-        return 0
-    print("ERRO: nenhuma porta livre entre 8765 e 8775.", file=sys.stderr)
-    return 2
+    print(f"ERRO: {message}", file=sys.stderr)
 
 
 class UIRequestHandler(BaseHTTPRequestHandler):
