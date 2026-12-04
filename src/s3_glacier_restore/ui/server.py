@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hmac
+import http.client
 import json
 import os
+import secrets
 import shutil
 import sys
 import webbrowser
@@ -58,6 +61,11 @@ class RunnerLike(Protocol):
 class UIState:
     appdata: Path
     runner: RunnerLike
+    admin_token: str = ""
+
+
+_MAX_BODY_BYTES = 1_000_000
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
 
 class UIServer(ThreadingHTTPServer):
@@ -86,6 +94,29 @@ def build_server(
     appdata.mkdir(parents=True, exist_ok=True)
     state = UIState(appdata=appdata, runner=runner or default_runner)
     return UIServer(("127.0.0.1", port), UIRequestHandler, ui=state)
+
+
+def existing_instance_url(appdata_dir: Path | None = None) -> str:
+    """Return the URL of a healthy instance recorded in ``ui.port``."""
+    appdata = Path(appdata_dir) if appdata_dir else _default_appdata()
+    try:
+        port = int((appdata / "ui.port").read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return ""
+    if not 0 < port < 65536:
+        return ""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+    try:
+        conn.request("GET", "/api/health")
+        response = conn.getresponse()
+        raw = response.read(4096)
+        if response.status == 200 and json.loads(raw or b"{}") == {"ok": True}:
+            return f"http://127.0.0.1:{port}/"
+    except (OSError, ValueError, http.client.HTTPException):
+        return ""
+    finally:
+        conn.close()
+    return ""
 
 
 def serve(appdata_dir: Path | None = None, port: int = 8765) -> int:
@@ -193,14 +224,39 @@ class UIRequestHandler(BaseHTTPRequestHandler):
     def _host_ok(self) -> bool:
         host = self.headers.get("Host", "")
         parsed = urlsplit(f"//{host}")
-        if parsed.hostname not in {"127.0.0.1", "localhost"}:
+        if parsed.hostname not in _LOOPBACK_HOSTS:
             return False
         if parsed.port is None:
             return True
         return parsed.port == cast(UIServer, self.server).server_address[1]
 
+    def _origin_ok(self) -> bool:
+        origin = self.headers.get("Origin", "")
+        if not origin:
+            return True
+        parsed = urlsplit(origin)
+        if parsed.scheme != "http" or parsed.hostname not in _LOOPBACK_HOSTS:
+            return False
+        if parsed.port is None:
+            return True
+        return parsed.port == cast(UIServer, self.server).server_address[1]
+
+    def _admin_ok(self) -> bool:
+        token = self.headers.get("X-Admin-Token", "")
+        expected = self.ui.admin_token
+        return bool(expected) and hmac.compare_digest(token, expected)
+
+    def _content_length(self) -> int:
+        try:
+            return int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            return -1
+
+    def _content_type(self) -> str:
+        return self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+
     def _read_json(self) -> dict[str, object]:
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        length = self._content_length()
         raw = self.rfile.read(length) if length else b"{}"
         payload = json.loads(raw.decode("utf-8"))
         if not isinstance(payload, dict):
@@ -208,9 +264,11 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         return payload
 
     def _drain_body(self) -> None:
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        if length:
-            self.rfile.read(length)
+        length = self._content_length()
+        if length > 0:
+            self.rfile.read(min(length, _MAX_BODY_BYTES + 1))
+        if length > _MAX_BODY_BYTES:
+            self.close_connection = True
 
     def do_GET(self) -> None:
         if not self._host_ok():
@@ -229,14 +287,8 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(HTTPStatus.OK, self.ui.runner.progress(run_id))
             return
-        static = {
-            "/": ("index.html", "text/html; charset=utf-8"),
-            "/styles.css": ("styles.css", "text/css; charset=utf-8"),
-            "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-        }
-        if path in static:
-            name, content_type = static[path]
-            self._send_file(resource_path(name), content_type)
+        if path == "/":
+            self._send_file(resource_path("index.html"), "text/html; charset=utf-8")
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "rota nao encontrada"})
 
@@ -244,6 +296,27 @@ class UIRequestHandler(BaseHTTPRequestHandler):
         if not self._host_ok():
             self._drain_body()
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "host invalido"})
+            return
+        if not self._origin_ok():
+            self._drain_body()
+            self.close_connection = True
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "origem invalida"})
+            return
+        length = self._content_length()
+        if length < 0 or length > _MAX_BODY_BYTES:
+            self._drain_body()
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"ok": False, "error": "corpo grande demais"},
+            )
+            return
+        if self._content_type() != "application/json":
+            self._drain_body()
+            self.close_connection = True
+            self._send_json(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                {"ok": False, "error": "content-type deve ser application/json"},
+            )
             return
         try:
             body = self._read_json()
@@ -272,8 +345,16 @@ class UIRequestHandler(BaseHTTPRequestHandler):
     def _dispatch(self, path: str, body: dict[str, object]) -> tuple[HTTPStatus, dict[str, object]]:
         api = self.ui.runner
         if path == "/api/admin/unlock":
-            ok = auth.verify_admin_password(str(body.get("password", "")), self.ui.appdata)
-            return HTTPStatus.OK, {"ok": ok}
+            if not auth.verify_admin_password(str(body.get("password", "")), self.ui.appdata):
+                return HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "senha incorreta"}
+            token = secrets.token_urlsafe(32)
+            self.ui.admin_token = token
+            return HTTPStatus.OK, {"ok": True, "token": token}
+        if path in {"/api/admin/password", "/api/admin/run"} and not self._admin_ok():
+            return HTTPStatus.UNAUTHORIZED, {
+                "ok": False,
+                "error": "sessao admin expirada; desbloqueie de novo",
+            }
         if path == "/api/admin/password":
             password = str(body.get("password", ""))
             confirm = str(body.get("confirm", ""))

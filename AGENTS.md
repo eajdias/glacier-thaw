@@ -70,6 +70,22 @@ in code, logs, reports or commit — grep for `AKIA|Secret|password` before comm
   flags — a silent 20k cap on a 700k-object serial would hand off an incomplete
   bucket. `write_handoff` must carry `--max-list` into the download command for
   the same reason.
+- **`None` vs `""` in prefixes.** `RestoreConfig` treats `None` as "not
+  provided" (legacy `<label>/` default) and `""` as the whole bucket. The
+  `__child` commands send explicit `src_prefix`/`dst_prefix` on the namespace
+  and `resolve_locations` must honor them; never derive the download scope from
+  the label (a label is just the run name).
+- **Truncation blocks now.** `restore`/`copy` return exit 2 when
+  `census.truncated`; `download` returns exit 2 when its listing hits
+  `--max-list` (including per selected prefix). Do not "fix" a block by ignoring
+  the flag — raise `--max-list` or narrow the selection.
+- **Admin HTTP routes require a session token.** `/api/admin/unlock` issues
+  `X-Admin-Token`; `/api/admin/run` and `/api/admin/password` reject without it.
+  POSTs also require JSON content type, a loopback `Origin` (when present) and a
+  body ≤1 MB. Keep the Origin/session checks when adding routes.
+- **CopyObject stops at 5 GB.** `_copy_one` switches to multipart
+  (`create_multipart_upload` + `upload_part_copy` + `complete_multipart_upload`)
+  above 5 GB; keep the branch when refactoring copy. Abort the upload on failure.
 - **DataSync ARN validation runs before IAM.** A probe with a malformed ARN
   returns `InvalidRequestException` (regex) even without permission. To test
   IAM, use a well-formed but nonexistent ARN and read `AccessDenied` vs
@@ -89,6 +105,8 @@ in code, logs, reports or commit — grep for `AKIA|Secret|password` before comm
   OS-assigned ephemeral port and writes the real one to `ui.port`. Never test
   startup by assuming a fixed port; read the file. A total bind failure shows a
   message box and writes `ui-error.log` (the windowed exe has no console).
+  `entry` reuses a healthy instance from `ui.port` instead of spawning another
+  server and overwriting the file.
 - **`__child download` argv must match `ui.child.build_parser`.** The runner
   once passed `--skip-head`, which the child parser rejects, so every UI
   download failed instantly with argparse exit 2. `test_ui_runner` parses the

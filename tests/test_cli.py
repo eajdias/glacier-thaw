@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,9 @@ from s3_glacier_restore.cli import (
     EXIT_OK,
     _setup,
     build_parser,
+    cmd_copy,
     cmd_download,
+    cmd_restore,
     local_path_for,
     main,
     resolve_locations,
@@ -29,6 +32,61 @@ def test_local_path_for() -> None:
 
     assert local_path_for("1/a/b.png", "1/", Path("out")) == Path("out/a/b.png")
     assert local_path_for("other.png", "1/", Path("out")) == Path("out/other.png")
+
+
+def test_local_path_for_rejects_traversal(tmp_path: Path) -> None:
+    for key in ("1/../../evil", "/abs", "C:evil", "a\\..\\b", "1/dir/"):
+        with pytest.raises(ValueError):
+            local_path_for(key, "1/", tmp_path / "out")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific names")
+def test_local_path_for_rejects_windows_invalid_names(tmp_path: Path) -> None:
+    for key in ("1/CON.txt", "1/aux", "1/trailing.", "1/trailing ", "1/a:b"):
+        with pytest.raises(ValueError):
+            local_path_for(key, "1/", tmp_path / "out")
+
+
+def test_config_explicit_empty_prefix_means_whole_bucket() -> None:
+    cfg = RestoreConfig(
+        serial="1234-5678-90",
+        src_bucket="src-test",
+        dst_bucket="dst-test",
+        src_prefix="",
+        dst_prefix="",
+    )
+    assert cfg.src_prefix == ""
+    assert cfg.dst_prefix == ""
+    assert cfg.src_uri() == "s3://src-test/"
+    assert cfg.dst_uri() == "s3://dst-test/"
+
+
+def test_resolve_locations_honors_explicit_prefixes() -> None:
+    args = argparse.Namespace(
+        cmd="download",
+        serial="cliente",
+        src_bucket="bucket-test",
+        dst_bucket="bucket-test",
+        src_prefix="backups/2024/",
+        dst_prefix="backups/2024/",
+    )
+    assert resolve_locations(args) == (
+        "cliente",
+        "bucket-test",
+        "backups/2024/",
+        "bucket-test",
+        "backups/2024/",
+    )
+
+
+def test_resolve_locations_legacy_keeps_default_prefix() -> None:
+    args = argparse.Namespace(
+        cmd="download",
+        serial="cliente",
+        src_bucket="bucket-test",
+        dst_bucket="bucket-test",
+    )
+    assert resolve_locations(args) == ("cliente", "bucket-test", None, "bucket-test", None)
 
 
 def test_config_prefixes() -> None:
@@ -359,8 +417,10 @@ class _DownloadS3:
     def list_objects_v2(self, **kwargs: object) -> dict[str, object]:
         return {
             "Contents": [
+                {"Key": "1234-5678-90/root.txt", "Size": 3, "StorageClass": "STANDARD"},
                 {"Key": "1234-5678-90/Images/a.png", "Size": 3, "StorageClass": "STANDARD"},
                 {"Key": "1234-5678-90/Images/sub/b.png", "Size": 3, "StorageClass": "STANDARD"},
+                {"Key": "1234-5678-90/Images2/evil.png", "Size": 3, "StorageClass": "STANDARD"},
                 {"Key": "1234-5678-90/Database/dump.sql", "Size": 3, "StorageClass": "STANDARD"},
                 {"Key": "1234-5678-90/", "Size": 0},
             ]
@@ -401,6 +461,8 @@ def _stub_download_setup(
         region=args.region,
         src_bucket=args.src_bucket,
         dst_bucket=args.dst_bucket,
+        src_prefix=getattr(args, "src_prefix", None),
+        dst_prefix=getattr(args, "dst_prefix", None),
         max_list=args.max_list,
         dry_run=args.dry_run,
         log_dir=Path(args.log_dir),
@@ -438,6 +500,7 @@ def test_download_prefix_filters_keys(
         "1234-5678-90/Images/a.png",
         "1234-5678-90/Images/sub/b.png",
     ]
+    assert all("Images2" not in key for key in s3.downloaded)
     assert (tmp_path / "out" / "Images" / "sub" / "b.png").exists()
     out = capsys.readouterr().out
     assert "DOWNLOAD: baixados=1 pulados=0 falhas=0" in out
@@ -459,6 +522,92 @@ def test_download_prefix_accepts_serial_prefixed_value(
         "1234-5678-90/Images/a.png",
         "1234-5678-90/Images/sub/b.png",
     ]
+
+
+def test_download_root_selection_only_direct_objects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    s3 = _DownloadS3()
+    args = _download_args(tmp_path, prefix=[""])
+    _stub_download_setup(monkeypatch, tmp_path, s3, args)
+    _head_spy(monkeypatch, [])
+
+    rc = cmd_download(args)
+
+    assert rc == EXIT_OK
+    assert s3.downloaded == ["1234-5678-90/root.txt"]
+
+
+def test_download_label_collision_does_not_widen_scope(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    s3 = _DownloadS3()
+    args = _download_args(
+        tmp_path,
+        serial="Images",
+        dst_prefix="1234-5678-90/",
+        prefix=["Images/"],
+    )
+    _stub_download_setup(monkeypatch, tmp_path, s3, args)
+    _head_spy(monkeypatch, [])
+
+    rc = cmd_download(args)
+
+    assert rc == EXIT_OK
+    assert s3.downloaded == [
+        "1234-5678-90/Images/a.png",
+        "1234-5678-90/Images/sub/b.png",
+    ]
+
+
+def test_download_without_prefix_downloads_everything(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    s3 = _DownloadS3()
+    args = _download_args(tmp_path)
+    _stub_download_setup(monkeypatch, tmp_path, s3, args)
+    _head_spy(monkeypatch, [])
+
+    rc = cmd_download(args)
+
+    assert rc == EXIT_OK
+    assert sorted(s3.downloaded) == [
+        "1234-5678-90/Database/dump.sql",
+        "1234-5678-90/Images/a.png",
+        "1234-5678-90/Images/sub/b.png",
+        "1234-5678-90/Images2/evil.png",
+        "1234-5678-90/root.txt",
+    ]
+
+
+def test_download_blocks_when_listing_is_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    s3 = _DownloadS3()
+    args = _download_args(tmp_path, max_list=2)
+    _stub_download_setup(monkeypatch, tmp_path, s3, args)
+
+    rc = cmd_download(args)
+
+    assert rc == EXIT_BLOCKED
+    assert s3.downloaded == []
+    assert "BLOQUEADO" in capsys.readouterr().out
+
+
+def test_download_exact_max_list_is_not_truncated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    s3 = _DownloadS3()
+    args = _download_args(tmp_path, max_list=5)
+    _stub_download_setup(monkeypatch, tmp_path, s3, args)
+    _head_spy(monkeypatch, [])
+
+    rc = cmd_download(args)
+
+    assert rc == EXIT_OK
+    assert len(s3.downloaded) == 5
 
 
 def test_download_skip_head_skips_head_and_logs_flag(
@@ -496,3 +645,130 @@ def test_download_dry_run_without_skip_still_heads(
 
     assert rc == EXIT_OK
     assert heads == ["1234-5678-90/Images/a.png", "1234-5678-90/Images/sub/b.png"]
+
+
+class _TruncatedS3:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def list_objects_v2(self, **kwargs: object) -> dict[str, object]:
+        return {
+            "Contents": [
+                {"Key": "s/a", "Size": 1, "StorageClass": "DEEP_ARCHIVE"},
+                {"Key": "s/b", "Size": 1, "StorageClass": "DEEP_ARCHIVE"},
+                {"Key": "s/c", "Size": 1, "StorageClass": "DEEP_ARCHIVE"},
+            ]
+        }
+
+    def restore_object(self, **kwargs: object) -> dict[str, object]:
+        self.calls.append("restore")
+        return {}
+
+    def copy_object(self, **kwargs: object) -> dict[str, object]:
+        self.calls.append("copy")
+        return {}
+
+
+def _stub_census_setup(monkeypatch: pytest.MonkeyPatch, tmp_path, s3: _TruncatedS3) -> None:
+    cfg = RestoreConfig(
+        serial="job",
+        profile="env",
+        src_bucket="src-test",
+        dst_bucket="dst-test",
+        max_list=2,
+        log_dir=tmp_path / "logs",
+        report_dir=tmp_path / "reports",
+    )
+    logger = AuditLogger(
+        tmp_path / "logs", cfg.run_id, cfg.serial, cfg.profile, account="1", actor="arn:test"
+    )
+    monkeypatch.setattr("s3_glacier_restore.cli._setup", lambda _args: (cfg, logger, s3))
+
+
+def test_restore_blocks_truncated_census(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    s3 = _TruncatedS3()
+    _stub_census_setup(monkeypatch, tmp_path, s3)
+    args = argparse.Namespace(cmd="restore", workers=1, dry_run=False)
+
+    rc = cmd_restore(args)
+
+    assert rc == EXIT_BLOCKED
+    assert s3.calls == []
+    assert "BLOQUEADO" in capsys.readouterr().out
+
+
+def test_copy_blocks_truncated_census(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    s3 = _TruncatedS3()
+    _stub_census_setup(monkeypatch, tmp_path, s3)
+    args = argparse.Namespace(cmd="copy", workers=1, storage_class="STANDARD", dry_run=False)
+
+    rc = cmd_copy(args)
+
+    assert rc == EXIT_BLOCKED
+    assert s3.calls == []
+    assert "BLOQUEADO" in capsys.readouterr().out
+
+
+def test_download_child_keeps_root_prefix(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    from s3_glacier_restore.ui import child
+
+    captured: dict[str, argparse.Namespace] = {}
+
+    def fake_download(args: argparse.Namespace) -> int:
+        captured["args"] = args
+        return 0
+
+    monkeypatch.setattr(child, "cmd_download", fake_download)
+    args = child.build_parser().parse_args(
+        [
+            "download",
+            "--bucket",
+            "bucket-test",
+            "--root",
+            "backups/2024/",
+            "--label",
+            "cliente",
+            "--dest",
+            str(tmp_path),
+        ]
+    )
+
+    assert child.cmd_download_child(args) == 0
+    assert captured["args"].serial == "cliente"
+    assert captured["args"].src_prefix == "backups/2024/"
+    assert captured["args"].dst_prefix == "backups/2024/"
+
+
+class _TraversalS3(_DownloadS3):
+    def list_objects_v2(self, **kwargs: object) -> dict[str, object]:
+        return {
+            "Contents": [
+                {
+                    "Key": "1234-5678-90/../../evil.txt",
+                    "Size": 3,
+                    "StorageClass": "STANDARD",
+                }
+            ]
+        }
+
+
+def test_download_rejects_path_traversal(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    s3 = _TraversalS3()
+    args = _download_args(tmp_path)
+    _stub_download_setup(monkeypatch, tmp_path, s3, args)
+    _head_spy(monkeypatch, [])
+
+    rc = cmd_download(args)
+
+    assert rc == EXIT_ERROR
+    assert not (tmp_path / "evil.txt").exists()
+    assert not (tmp_path / "out" / "evil.txt").exists()
+    logs = list((tmp_path / "logs").glob("*.jsonl"))
+    events = [
+        json.loads(line) for path in logs for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(event.get("error_code") == "LocalPathError" for event in events)

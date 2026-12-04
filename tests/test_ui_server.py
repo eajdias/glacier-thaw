@@ -98,16 +98,18 @@ def _request(
     path: str,
     body: dict[str, object] | None = None,
     host: str | None = None,
+    headers: dict[str, str] | None = None,
+    content_type: str = "application/json",
 ) -> tuple[int, dict[str, object], str]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    headers = {"Content-Type": "application/json"}
+    all_headers = {"Content-Type": content_type, **(headers or {})}
     payload = json.dumps(body).encode("utf-8") if body is not None else None
     if host is None:
-        conn.request(method, path, body=payload, headers=headers)
+        conn.request(method, path, body=payload, headers=all_headers)
     else:
         conn.putrequest(method, path, skip_host=True)
         conn.putheader("Host", host)
-        for key, value in headers.items():
+        for key, value in all_headers.items():
             conn.putheader(key, value)
         conn.endheaders(payload)
     response = conn.getresponse()
@@ -115,6 +117,12 @@ def _request(
     parsed = json.loads(raw) if raw else {}
     conn.close()
     return response.status, parsed, raw
+
+
+def _unlock(port: int, password: str) -> str:
+    status, payload, _ = _request(port, "POST", "/api/admin/unlock", {"password": password})
+    assert status == 200 and payload["ok"] is True
+    return str(payload["token"])
 
 
 def _block() -> str:
@@ -160,8 +168,9 @@ def test_admin_unlock_uses_hash_from_environment(
         bad_status, bad, _ = _request(port, "POST", "/api/admin/unlock", {"password": "wrong"})
         good_status, good, _ = _request(port, "POST", "/api/admin/unlock", {"password": password})
 
-    assert bad_status == 200 and bad == {"ok": False}
-    assert good_status == 200 and good == {"ok": True}
+    assert bad_status == 401 and bad["ok"] is False
+    assert good_status == 200 and good["ok"] is True
+    assert isinstance(good.get("token"), str) and good["token"]
 
 
 def test_admin_password_can_be_changed_and_unlocks_with_new_value(
@@ -174,43 +183,70 @@ def test_admin_password_can_be_changed_and_unlocks_with_new_value(
     auth.set_admin_password(old, tmp_path)
 
     with _running(FakeRunner(), tmp_path) as (port, _):
+        token = _unlock(port, old)
         change_status, change, _ = _request(
-            port, "POST", "/api/admin/password", {"password": new, "confirm": new}
+            port,
+            "POST",
+            "/api/admin/password",
+            {"password": new, "confirm": new},
+            headers={"X-Admin-Token": token},
         )
         new_status, new_payload, _ = _request(port, "POST", "/api/admin/unlock", {"password": new})
         old_status, old_payload, _ = _request(port, "POST", "/api/admin/unlock", {"password": old})
 
     assert change_status == 200 and change == {"ok": True}
-    assert new_status == 200 and new_payload == {"ok": True}
-    assert old_status == 200 and old_payload == {"ok": False}
+    assert new_status == 200 and new_payload["ok"] is True and new_payload["token"]
+    assert old_status == 401 and old_payload["ok"] is False
 
 
 def test_admin_password_change_rejects_mismatch(tmp_path: Path) -> None:
+    password = "unlock-" + "3" * 10
+    auth.set_admin_password(password, tmp_path)
     with _running(FakeRunner(), tmp_path) as (port, _):
+        token = _unlock(port, password)
         status, payload, _ = _request(
-            port, "POST", "/api/admin/password", {"password": "new", "confirm": "other"}
+            port,
+            "POST",
+            "/api/admin/password",
+            {"password": "new", "confirm": "other"},
+            headers={"X-Admin-Token": token},
         )
 
     assert status == 400
     assert payload["ok"] is False
-    assert not (tmp_path / "admin-auth.json").exists()
+    assert auth.verify_admin_password(password, tmp_path)
 
 
 def test_admin_password_change_rejects_empty_password(tmp_path: Path) -> None:
+    password = "unlock-" + "4" * 10
+    auth.set_admin_password(password, tmp_path)
     with _running(FakeRunner(), tmp_path) as (port, _):
+        token = _unlock(port, password)
         status, payload, _ = _request(
-            port, "POST", "/api/admin/password", {"password": "  ", "confirm": "  "}
+            port,
+            "POST",
+            "/api/admin/password",
+            {"password": "  ", "confirm": "  "},
+            headers={"X-Admin-Token": token},
         )
 
     assert status == 400
     assert payload["ok"] is False
+    assert auth.verify_admin_password(password, tmp_path)
 
 
 def test_admin_run_rejects_download_without_spawning(tmp_path: Path) -> None:
     runner = FakeRunner()
+    password = "unlock-" + "5" * 10
+    auth.set_admin_password(password, tmp_path)
     with _running(runner, tmp_path) as (port, _):
+        token = _unlock(port, password)
         status, payload, _ = _request(
-            port, "POST", "/api/admin/run", {"command": "download", "args": []}
+            port,
+            "POST",
+            "/api/admin/run",
+            {"command": "download", "args": []},
+            headers={"X-Admin-Token": token},
         )
 
     assert status == 400
@@ -223,9 +259,16 @@ def test_admin_run_spawn_failure_returns_503(tmp_path: Path) -> None:
         def admin_run(self, command: str, args: list[str]) -> str:
             raise SpawnError("nao foi possivel iniciar o processo local")
 
+    password = "unlock-" + "6" * 10
+    auth.set_admin_password(password, tmp_path)
     with _running(FailingRunner(), tmp_path) as (port, _):
+        token = _unlock(port, password)
         status, payload, _ = _request(
-            port, "POST", "/api/admin/run", {"command": "verify", "args": []}
+            port,
+            "POST",
+            "/api/admin/run",
+            {"command": "verify", "args": []},
+            headers={"X-Admin-Token": token},
         )
 
     assert status == 503
@@ -296,6 +339,109 @@ def test_download_starts_child_and_progress_is_available(tmp_path: Path) -> None
     assert progress_status == 200
     assert progress["downloaded"] == 2
     assert progress["exit_code"] == 0
+
+
+def test_admin_run_requires_session(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    with _running(runner, tmp_path) as (port, _):
+        status, payload, _ = _request(
+            port, "POST", "/api/admin/run", {"command": "verify", "args": []}
+        )
+
+    assert status == 401
+    assert payload["ok"] is False
+    assert runner.calls == []
+
+
+def test_admin_password_change_requires_session(tmp_path: Path) -> None:
+    with _running(FakeRunner(), tmp_path) as (port, _):
+        status, payload, _ = _request(
+            port, "POST", "/api/admin/password", {"password": "new", "confirm": "new"}
+        )
+
+    assert status == 401
+    assert payload["ok"] is False
+    assert not (tmp_path / "admin-auth.json").exists()
+
+
+def test_cross_origin_post_is_rejected(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    with _running(runner, tmp_path) as (port, _):
+        status, payload, _ = _request(
+            port,
+            "POST",
+            "/api/validate-credentials",
+            {"block": _block(), "dst": DST, "label": SERIAL},
+            headers={"Origin": "http://evil.example"},
+        )
+
+    assert status == 403
+    assert payload["ok"] is False
+    assert runner.calls == []
+
+
+def test_non_json_content_type_is_rejected(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    with _running(runner, tmp_path) as (port, _):
+        status, payload, _ = _request(
+            port,
+            "POST",
+            "/api/validate-credentials",
+            {"block": _block(), "dst": DST, "label": SERIAL},
+            content_type="text/plain",
+        )
+
+    assert status == 415
+    assert payload["ok"] is False
+    assert runner.calls == []
+
+
+def test_oversized_body_is_rejected(tmp_path: Path) -> None:
+    runner = FakeRunner()
+    with _running(runner, tmp_path) as (port, _):
+        status, payload, _ = _request(
+            port,
+            "POST",
+            "/api/validate-credentials",
+            {"padding": "x" * (server._MAX_BODY_BYTES + 1)},
+        )
+
+    assert status == 413
+    assert payload["ok"] is False
+    assert runner.calls == []
+
+
+def test_check_destination_returns_ok_false_with_http_200(tmp_path: Path) -> None:
+    with _running(FakeRunner(), tmp_path) as (port, _):
+        status, payload, _ = _request(
+            port,
+            "POST",
+            "/api/check-destination",
+            {"path": str(tmp_path), "required_bytes": 10**15},
+        )
+
+    assert status == 200
+    assert payload["ok"] is False
+    assert "free_bytes" in payload
+
+
+def test_existing_instance_url_detects_running_server(tmp_path: Path) -> None:
+    with _running(FakeRunner(), tmp_path) as (port, _):
+        (tmp_path / "ui.port").write_text(str(port), encoding="ascii")
+        assert server.existing_instance_url(tmp_path) == f"http://127.0.0.1:{port}/"
+
+    assert server.existing_instance_url(tmp_path) == ""
+
+
+def test_entry_reuses_healthy_instance(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from s3_glacier_restore.ui import entry
+
+    monkeypatch.setattr(entry, "existing_instance_url", lambda _appdata: "http://127.0.0.1:1/")
+    opened: list[str] = []
+    monkeypatch.setattr(entry.webbrowser, "open", lambda url: opened.append(url) or True)
+
+    assert entry.main([str(tmp_path)]) == 0
+    assert opened == ["http://127.0.0.1:1/"]
 
 
 def test_serve_falls_back_to_ephemeral_port_when_range_is_reserved(

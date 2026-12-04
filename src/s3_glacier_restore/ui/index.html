@@ -754,7 +754,8 @@ const themeToggle = $("theme-toggle");
 const themeQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 const state = {
   block: "", dst: "", label: "", region: "", prefixes: [], selected: [],
-  totalBytes: 0, totalObjects: 0, runId: "", pollDelay: 1000, consumer: "client"
+  totalBytes: 0, totalObjects: 0, runId: "", pollDelay: 1000, consumer: "client",
+  adminToken: ""
 };
 
 function storedTheme() {
@@ -837,15 +838,15 @@ function formatBytes(value) {
   return `${size.toFixed(index ? 1 : 0)} ${units[index]}`;
 }
 
-async function api(path, body) {
+async function api(path, body, headers = {}) {
   const response = await fetch(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body)
   });
   let data = {};
   try { data = await response.json(); } catch (_) { data = {}; }
-  if (!response.ok || data.ok === false) {
+  if (!response.ok) {
     const detail = (data.errors || []).join("; ") || data.error || `HTTP ${response.status}`;
     const failure = new Error(detail);
     failure.data = data;
@@ -908,7 +909,9 @@ async function runAdminCommand(command) {
   const extra = $("admin-extra").value.trim();
   if (extra) args.push(...extra.split(/\s+/));
   try {
-    const result = await api("/api/admin/run", { command, args });
+    const result = await api("/api/admin/run", { command, args }, {
+      "X-Admin-Token": state.adminToken
+    });
     state.consumer = "admin";
     state.runId = result.run_id;
     state.pollDelay = 1000;
@@ -935,7 +938,9 @@ async function changeAdminPassword(event) {
     return;
   }
   try {
-    await api("/api/admin/password", { password, confirm });
+    await api("/api/admin/password", { password, confirm }, {
+      "X-Admin-Token": state.adminToken
+    });
     $("admin-new-password").value = "";
     $("admin-confirm-password").value = "";
     setStatus("admin-password-message", "Senha alterada. Use a nova senha no próximo acesso.", "ok");
@@ -1214,14 +1219,15 @@ function bind() {
   applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light");
   $("choose-admin").addEventListener("click", () => show("admin-login"));
   $("choose-client").addEventListener("click", () => show("client-credentials"));
-  $("admin-back-mode").addEventListener("click", () => { resetAdminPasswordForm(); show("mode"); });
-  $("admin-exit").addEventListener("click", () => { resetAdminPasswordForm(); show("mode"); });
+  $("admin-back-mode").addEventListener("click", () => { resetAdminPasswordForm(); state.adminToken = ""; show("mode"); });
+  $("admin-exit").addEventListener("click", () => { resetAdminPasswordForm(); state.adminToken = ""; show("mode"); });
   $("admin-password-form").addEventListener("submit", changeAdminPassword);
   $("admin-login-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     try {
       const result = await api("/api/admin/unlock", { password: $("admin-password").value });
       if (!result.ok) throw new Error("Senha incorreta.");
+      state.adminToken = String(result.token || "");
       $("admin-password").value = "";
       resetAdminPasswordForm();
       renderAdminCards();

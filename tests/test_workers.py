@@ -124,6 +124,77 @@ def test_copy_one_copies_standard_without_head() -> None:
     assert s3.copied == ["1234-5678-90/a.png"]
 
 
+class FakeMultipartS3(FakeS3):
+    def __init__(self) -> None:
+        super().__init__()
+        self.created: dict[str, object] = {}
+        self.parts: list[dict[str, object]] = []
+        self.completed: dict[str, object] = {}
+        self.aborted = False
+
+    def head_object(self, **kwargs: object) -> dict:
+        return {"ContentType": "application/octet-stream", "Metadata": {"tag": "v"}}
+
+    def get_object_tagging(self, **kwargs: object) -> dict:
+        return {"TagSet": [{"Key": "env", "Value": "prod"}]}
+
+    def create_multipart_upload(self, **kwargs: object) -> dict:
+        self.created = dict(kwargs)
+        return {"UploadId": "upload-1"}
+
+    def upload_part_copy(self, **kwargs: object) -> dict:
+        self.parts.append(dict(kwargs))
+        return {"CopyPartResult": {"ETag": f"etag-{kwargs['PartNumber']}"}}
+
+    def complete_multipart_upload(self, **kwargs: object) -> dict:
+        self.completed = dict(kwargs)
+        return {}
+
+    def abort_multipart_upload(self, **kwargs: object) -> dict:
+        self.aborted = True
+        return {}
+
+    def copy_object(self, **kwargs: object) -> dict:
+        raise AssertionError("CopyObject must not be used above 5 GB")
+
+
+def test_copy_one_uses_multipart_above_five_gb() -> None:
+    size = 5 * 1000**3 + 1
+    s3 = FakeMultipartS3()
+
+    outcome, code, _, _, reason = _copy_one(s3, _cfg(), "1234-5678-90/big.bin", "STANDARD", size)
+
+    assert (outcome, code, reason) == ("ok", None, "copied")
+    assert s3.created["StorageClass"] == "STANDARD"
+    assert s3.created["ContentType"] == "application/octet-stream"
+    assert s3.created["Metadata"] == {"tag": "v"}
+    assert s3.created["Tagging"] == "env=prod"
+    assert [part["PartNumber"] for part in s3.parts] == list(range(1, len(s3.parts) + 1))
+    assert s3.parts[0]["CopySourceRange"] == "bytes=0-268435455"
+    assert str(s3.parts[-1]["CopySourceRange"]).endswith(f"-{size - 1}")
+    assert s3.completed["UploadId"] == "upload-1"
+    assert len(s3.completed["MultipartUpload"]["Parts"]) == len(s3.parts)
+    assert s3.aborted is False
+
+
+def test_copy_one_aborts_multipart_on_failure() -> None:
+    class FailingMultipartS3(FakeMultipartS3):
+        def upload_part_copy(self, **kwargs: object) -> dict:
+            err = ClientError(
+                {"Error": {"Code": "AccessDenied", "Message": "nope"}},
+                "UploadPartCopy",
+            )
+            raise err
+
+    s3 = FailingMultipartS3()
+    outcome, code, _, _, reason = _copy_one(
+        s3, _cfg(), "1234-5678-90/big.bin", "STANDARD", 5 * 1000**3 + 1
+    )
+
+    assert (outcome, code, reason) == ("fail", "AccessDenied", "copy failed")
+    assert s3.aborted is True
+
+
 def test_cli_parses_copy_workers() -> None:
     args = build_parser().parse_args(
         ["copy", "--serial", "1234-5678-90", "--profile", "verificar", "--workers", "20"]

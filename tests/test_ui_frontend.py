@@ -162,6 +162,32 @@ def test_theme_toggle_is_local_and_persistent() -> None:
     assert "color-scheme: dark" in html
 
 
+def test_admin_requests_require_session_token() -> None:
+    html = _html()
+    assert "X-Admin-Token" in html
+    assert "state.adminToken" in html
+    assert "result.token" in html
+    run = html[
+        html.index("async function runAdminCommand") : html.index(
+            "async function changeAdminPassword"
+        )
+    ]
+    assert '"X-Admin-Token": state.adminToken' in run
+    change = html[
+        html.index("async function changeAdminPassword") : html.index(
+            "function resetAdminPasswordForm"
+        )
+    ]
+    assert '"X-Admin-Token": state.adminToken' in change
+
+
+def test_api_only_raises_on_http_error() -> None:
+    html = _html()
+    api = html[html.index("async function api(") : html.index("function renderAdminCards")]
+    assert "if (!response.ok)" in api
+    assert "data.ok === false" not in api
+
+
 def _dark_tokens() -> dict[str, str]:
     block = re.search(r':root\[data-theme="dark"\]\s*\{(.*?)\n  \}', _html(), re.DOTALL)
     assert block is not None, "bloco do tema escuro ausente"

@@ -376,3 +376,18 @@ def test_cancel_keeps_cancelled_status(monkeypatch: pytest.MonkeyPatch, tmp_path
 
     assert progress["status"] == "cancelled"
     assert progress["exit_code"] == -15
+
+
+def test_prune_finished_runs_keeps_latest(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(runner, "_RUNS", {})
+    total = runner._MAX_FINISHED_RUNS + 3
+    for index in range(total):
+        runner._RUNS[f"run-{index}"] = {"status": "done", "started": float(index)}
+
+    runner._prune_finished_runs()
+
+    assert len(runner._RUNS) == runner._MAX_FINISHED_RUNS
+    assert "run-0" not in runner._RUNS
+    assert "run-2" not in runner._RUNS
+    assert "run-3" in runner._RUNS
+    assert f"run-{total - 1}" in runner._RUNS

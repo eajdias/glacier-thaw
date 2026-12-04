@@ -42,8 +42,9 @@ class RestoreConfig:
     region: str = DEFAULT_REGION
     src_bucket: str = ""
     dst_bucket: str = ""
-    src_prefix: str = ""
-    dst_prefix: str = ""
+    # None means "not provided" (legacy <label>/ default); "" means the whole bucket.
+    src_prefix: str | None = None
+    dst_prefix: str | None = None
     dest_storage_class: str = DEFAULT_STORAGE_CLASS
     restore_days: int = 7
     restore_tier: str = "Standard"
@@ -61,8 +62,12 @@ class RestoreConfig:
             raise ValueError("bucket de origem ausente: informe --src ou S3_RESTORE_SRC_BUCKET")
         if not self.dst_bucket.strip():
             raise ValueError("bucket de destino ausente: informe --dst ou S3_RESTORE_DST_BUCKET")
-        self.src_prefix = _normalize_prefix(self.src_prefix) or f"{self.serial}/"
-        self.dst_prefix = _normalize_prefix(self.dst_prefix) or f"{self.serial}/"
+        self.src_prefix = (
+            _normalize_prefix(self.src_prefix) if self.src_prefix is not None else f"{self.serial}/"
+        )
+        self.dst_prefix = (
+            _normalize_prefix(self.dst_prefix) if self.dst_prefix is not None else f"{self.serial}/"
+        )
         if self.restore_tier not in VALID_TIERS:
             raise ValueError(f"invalid restore tier: {self.restore_tier}")
         if self.dest_storage_class not in VALID_STORAGE_CLASSES:
