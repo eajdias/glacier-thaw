@@ -49,6 +49,7 @@ class RestoreConfig:
     restore_days: int = 7
     restore_tier: str = "Standard"
     max_list: int = 20000
+    exclude_prefixes: tuple[str, ...] = ()
     dry_run: bool = False
     log_dir: Path = field(default_factory=lambda: Path("logs"))
     report_dir: Path = field(default_factory=lambda: Path("reports"))
@@ -72,8 +73,8 @@ class RestoreConfig:
             raise ValueError(f"invalid restore tier: {self.restore_tier}")
         if self.dest_storage_class not in VALID_STORAGE_CLASSES:
             raise ValueError(f"invalid storage class: {self.dest_storage_class}")
-        if self.max_list <= 0:
-            raise ValueError("max_list must be positive")
+        if self.max_list < 0:
+            raise ValueError("max_list must be >= 0 (0 = no cap)")
         if not self.run_id:
             self.run_id = make_run_id(self.serial)
 

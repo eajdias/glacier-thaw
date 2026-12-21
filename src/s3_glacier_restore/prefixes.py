@@ -111,7 +111,7 @@ def list_prefixes(s3: S3Like, bucket: str, root: str, max_list: int = 700000) ->
             stat.bytes += size
             listing.objects += 1
             listing.bytes_total += size
-            if listing.objects >= max_list:
+            if max_list and listing.objects >= max_list:
                 listing.truncated = True
                 break
         if listing.truncated:

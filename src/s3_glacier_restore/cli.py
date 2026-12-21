@@ -6,6 +6,7 @@ import argparse
 import os
 import re
 import sys
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import suppress
 from pathlib import Path
@@ -19,13 +20,16 @@ from .locations import infer_label, parse_s3_location
 from .parity import compare_listings, list_scope
 from .report import write_report
 from .s3ops import (
+    FOLDER_MARKER,
+    S3ListError,
     S3ObjectRef,
-    collect_status,
     dst_key_for,
     head_restore_state,
     is_archived,
     is_downloadable,
+    iter_object_pages,
     run_census,
+    scan_status,
     timed,
 )
 
@@ -71,9 +75,20 @@ def _common(
         default=os.environ.get("S3_RESTORE_DST_BUCKET", ""),
         help="Bucket de destino (ou S3_RESTORE_DST_BUCKET)",
     )
-    sp.add_argument("--max-list", type=int, default=max_list_default, help="Objetos no censo")
+    sp.add_argument(
+        "--max-list", type=int, default=max_list_default, help="Objetos no censo (0 = sem teto)"
+    )
     sp.add_argument("--log-dir", default="logs")
     sp.add_argument("--report-dir", default="reports")
+
+
+def _exclude_option(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument(
+        "--exclude-prefix",
+        action="append",
+        default=[],
+        help="Prefixo S3 a ignorar na listagem (repetivel; uso interno do split)",
+    )
 
 
 def _auto_common(sp: argparse.ArgumentParser, serial_required: bool = True) -> None:
@@ -104,6 +119,25 @@ def _auto_common(sp: argparse.ArgumentParser, serial_required: bool = True) -> N
     )
     sp.add_argument("--state-dir", default="state")
     sp.add_argument("--handoff-dir", default="handoff")
+    sp.add_argument(
+        "--no-split",
+        dest="split",
+        action="store_false",
+        help="Nao divide por subprefixo (um unico run para o prefixo inteiro)",
+    )
+    sp.add_argument(
+        "--split-max-objects",
+        type=int,
+        default=250000,
+        help="Teto de objetos por subprefixo antes de dividir (default 250000)",
+    )
+    sp.add_argument(
+        "--split-depth",
+        type=int,
+        default=4,
+        help="Profundidade maxima da divisao por subprefixo (default 4)",
+    )
+    sp.add_argument("--max-parallel", type=int, default=2)
     sp.add_argument("--force", action="store_true", help="Restart even if done/failed")
     sp.add_argument(
         "--force-copy", action="store_true", help="Copy even if status never confirmed all restores"
@@ -125,6 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     c = sub.add_parser("restore", help="Solicita restore dos arquivados")
     _common(c)
+    _exclude_option(c)
     c.add_argument("--tier", default="Standard", choices=["Standard", "Bulk"])
     c.add_argument("--days", type=int, default=7)
     c.add_argument("--workers", type=int, default=8, help="Chamadas S3 em paralelo (default 8)")
@@ -132,10 +167,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     c = sub.add_parser("status", help="Progresso dos restores (somente leitura)")
     _common(c)
+    _exclude_option(c)
     c.add_argument("--workers", type=int, default=8, help="Heads S3 em paralelo (default 8)")
 
     c = sub.add_parser("copy", help="Copia legiveis para o destino em STANDARD")
     _common(c)
+    _exclude_option(c)
     c.add_argument(
         "--storage-class",
         default="STANDARD",
@@ -187,7 +224,6 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         help="Etiquetas (ex: 1234-5678-90) ou pares SRC=DST (ex: s3://bkt-a/p1=s3://bkt-b/p1)",
     )
-    c.add_argument("--max-parallel", type=int, default=2)
     return p
 
 
@@ -244,6 +280,7 @@ def _setup(args: argparse.Namespace) -> tuple[RestoreConfig, AuditLogger, object
             restore_days=getattr(args, "days", 7),
             restore_tier=getattr(args, "tier", "Standard"),
             max_list=args.max_list,
+            exclude_prefixes=tuple(getattr(args, "exclude_prefix", []) or ()),
             dry_run=bool(getattr(args, "dry_run", False)),
             log_dir=Path(args.log_dir),
             report_dir=Path(args.report_dir),
@@ -494,7 +531,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             f"\n!! Censo cortado em --max-list {cfg.max_list} - numeros parciais; "
             "rode com --max-list maior."
         )
-    print(f"\nArquivados (precisam restore): {len(census.archived)}")
+    print(f"\nArquivados (precisam restore): {census.archived}")
     if not census.ok:
         path = write_report(
             cfg.report_dir,
@@ -527,7 +564,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             [
                 (
                     "Bloqueio",
-                    f"{len(census.archived)} objeto(s) em Glacier/Deep Archive. "
+                    f"{census.archived} objeto(s) em Glacier/Deep Archive. "
                     "Uma copia direta FALHARA com 'Storage class does not support "
                     "synchronous retrieval'. Rode `restore` e aguarde antes de `copy`.",
                 )
@@ -638,57 +675,85 @@ def _record_restore(
 
 def cmd_restore(args: argparse.Namespace) -> int:
     cfg, logger, s3 = _setup(args)
-    census = run_census(s3, cfg.src_bucket, cfg.src_prefix, cfg.max_list)
-    if not census.ok:
+    # Probe first: never mutate a prefix whose listing does not fit the cap.
+    # The keys themselves are streamed later, so memory stays bounded.
+    probe = run_census(
+        s3, cfg.src_bucket, cfg.src_prefix, cfg.max_list, exclude=cfg.exclude_prefixes
+    )
+    if not probe.ok:
         print("ERRO: censo falhou - ver trilha.")
         return EXIT_ERROR
-    if census.truncated:
+    if probe.truncated:
         print(
             f"BLOQUEADO - censo cortado em --max-list {cfg.max_list}; "
             "rode de novo com --max-list maior antes de restaurar."
         )
         return EXIT_BLOCKED
-    if not census.archived:
+    if not probe.archived:
         print("Nada arquivado - nada a restaurar.")
         return EXIT_OK
     workers = max(1, int(getattr(args, "workers", 1) or 1))
     print(
-        f"Arquivados: {len(census.archived)} (tier={cfg.restore_tier}, days={cfg.restore_days}, "
+        f"Arquivados: {probe.archived} (tier={cfg.restore_tier}, days={cfg.restore_days}, "
         f"workers={workers})" + (" [DRY-RUN]" if cfg.dry_run else "")
     )
     ok = skip = fail = 0
-    if cfg.dry_run:
-        for obj in census.archived:
-            res = f"s3://{cfg.src_bucket}/{obj.key}"
-            logger.log(
-                "INFO",
-                "restore",
-                "s3:RestoreObject",
-                res,
-                "dry_run",
-                extra={"storage_class": obj.storage_class},
-            )
-        ok = len(census.archived)
-    elif workers == 1:
-        for i, obj in enumerate(census.archived, 1):
-            _, outcome, code, msg, duration = _restore_one(s3, cfg, obj)
-            ok, skip, fail = _record_restore(
-                logger, cfg, obj, outcome, code, msg, duration, ok, skip, fail
-            )
-            if i % 50 == 0:
-                print(f"  ... {i}/{len(census.archived)} (ok={ok} skip={skip} fail={fail})")
-    else:
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="restore") as ex:
-            futs = [ex.submit(_restore_one, s3, cfg, o) for o in census.archived]
-            for done_n, fut in enumerate(as_completed(futs), 1):
-                obj, outcome, code, msg, duration = fut.result()
-                ok, skip, fail = _record_restore(
-                    logger, cfg, obj, outcome, code, msg, duration, ok, skip, fail
-                )
-                if done_n % 50 == 0:
-                    print(
-                        f"  ... {done_n}/{len(census.archived)} (ok={ok} skip={skip} fail={fail})"
+    processed = 0
+
+    def record_all(
+        obj: object, outcome: str, code: str | None, msg: str | None, duration: int
+    ) -> None:
+        nonlocal ok, skip, fail, processed
+        ok, skip, fail = _record_restore(
+            logger, cfg, obj, outcome, code, msg, duration, ok, skip, fail
+        )
+        processed += 1
+        if processed % 50 == 0:
+            print(f"  ... {processed}/{probe.archived} (ok={ok} skip={skip} fail={fail})")
+
+    try:
+        if cfg.dry_run:
+            for page in iter_object_pages(
+                s3, cfg.src_bucket, cfg.src_prefix, cfg.max_list, cfg.exclude_prefixes
+            ):
+                for obj in page.objects:
+                    if not is_archived(obj.storage_class):
+                        continue
+                    logger.log(
+                        "INFO",
+                        "restore",
+                        "s3:RestoreObject",
+                        f"s3://{cfg.src_bucket}/{obj.key}",
+                        "dry_run",
+                        extra={"storage_class": obj.storage_class},
                     )
+                    processed += 1
+            ok = probe.archived
+        elif workers == 1:
+            for page in iter_object_pages(
+                s3, cfg.src_bucket, cfg.src_prefix, cfg.max_list, cfg.exclude_prefixes
+            ):
+                for obj in page.objects:
+                    if not is_archived(obj.storage_class):
+                        continue
+                    _, outcome, code, msg, duration = _restore_one(s3, cfg, obj)
+                    record_all(obj, outcome, code, msg, duration)
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="restore") as ex:
+                for page in iter_object_pages(
+                    s3, cfg.src_bucket, cfg.src_prefix, cfg.max_list, cfg.exclude_prefixes
+                ):
+                    refs = [obj for obj in page.objects if is_archived(obj.storage_class)]
+                    futures = [ex.submit(_restore_one, s3, cfg, obj) for obj in refs]
+                    for fut in as_completed(futures):
+                        obj, outcome, code, msg, duration = fut.result()
+                        record_all(obj, outcome, code, msg, duration)
+    except S3ListError as exc:
+        logger.log(
+            "ERROR", "restore", "s3:ListObjectsV2", cfg.src_uri(), "fail", exc.code, exc.message
+        )
+        print(f"ERRO: listagem falhou durante o restore ({exc.code}) - ver trilha.")
+        fail += 1
     print(f"\nRESTORE: solicitados={ok} ja_em_andamento={skip} falhas={fail}")
     if cfg.dry_run:
         verdict = f"DRY-RUN - nada foi solicitado; {ok} seriam restaurados. Rode sem --dry-run."
@@ -704,10 +769,10 @@ def cmd_restore(args: argparse.Namespace) -> int:
         [
             (
                 "Resultado",
-                f"solicitados={ok} ja_em_andamento={skip} falhas={fail} de {len(census.archived)}.",
+                f"solicitados={ok} ja_em_andamento={skip} falhas={fail} de {probe.archived}.",
             )
         ],
-        [(f"Origem ({census.scanned})", census)],
+        [(f"Origem ({probe.scanned})", probe)],
         verdict=verdict,
     )
     print(f"Relatorio: {path}\nTrilha: logs/{cfg.run_id}.jsonl")
@@ -716,12 +781,8 @@ def cmd_restore(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     cfg, logger, s3 = _setup(args)
-    census = run_census(s3, cfg.src_bucket, cfg.src_prefix, cfg.max_list)
-    if not census.ok:
-        print("ERRO: censo falhou - ver trilha.")
-        return EXIT_ERROR
     workers = max(1, int(getattr(args, "workers", 1) or 1))
-    print(f"Verificando {len(census.archived)} objeto(s) (workers={workers})...")
+    print(f"Verificando objetos (workers={workers})...")
     progress = 0
 
     def record(obj: S3ObjectRef, state: str, code: str | None, msg: str | None) -> None:
@@ -733,10 +794,48 @@ def cmd_status(args: argparse.Namespace) -> int:
             logger.log("INFO", "status", "s3:HeadObject", res, "ok", extra={"restore_state": state})
         progress += 1
         if progress % 200 == 0:
-            print(f"  ... {progress}/{len(census.archived)}")
+            print(f"  ... {progress} objeto(s) verificados")
 
-    counts = collect_status(s3, cfg.src_bucket, census.archived, workers, on_result=record)
+    scan = scan_status(
+        s3,
+        cfg.src_bucket,
+        cfg.src_prefix,
+        cfg.max_list,
+        workers,
+        on_result=record,
+        exclude=cfg.exclude_prefixes,
+    )
+    counts = scan.counts
     print(f"\nSTATUS: {counts.summary()}")
+    if scan.error is not None:
+        code = scan.error[0]
+        print(f"ERRO: censo falhou ({code}) - ver trilha.")
+        write_report(
+            cfg.report_dir,
+            cfg,
+            logger,
+            f"Status - {cfg.serial}",
+            [("Censo", f"FALHOU - {code}")],
+            [(f"Origem ({scan.census.scanned})", scan.census)],
+            verdict="BLOQUEADO - censo falhou.",
+        )
+        return EXIT_ERROR
+    if scan.truncated:
+        verdict = (
+            f"INCONCLUSIVO - censo cortado em --max-list {cfg.max_list}; "
+            "rode de novo com --max-list maior."
+        )
+        print("\n!! " + verdict)
+        write_report(
+            cfg.report_dir,
+            cfg,
+            logger,
+            f"Status - {cfg.serial}",
+            [("Restore", verdict)],
+            [(f"Origem ({scan.census.scanned})", scan.census)],
+            verdict=verdict,
+        )
+        return EXIT_BLOCKED
     verdict = (
         "Tudo restaurado - pode rodar `copy`."
         if counts.complete
@@ -748,7 +847,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         logger,
         f"Status - {cfg.serial}",
         [("Restore", verdict)],
-        [(f"Origem ({census.scanned})", census)],
+        [(f"Origem ({scan.census.scanned})", scan.census)],
         verdict=verdict,
     )
     print(f"Relatorio: {path}")
@@ -907,11 +1006,14 @@ def _record_copy(
 
 def cmd_copy(args: argparse.Namespace) -> int:
     cfg, logger, s3 = _setup(args)
-    census = run_census(s3, cfg.src_bucket, cfg.src_prefix, cfg.max_list)
-    if not census.ok:
+    # Probe first: never mutate a prefix whose listing does not fit the cap.
+    probe = run_census(
+        s3, cfg.src_bucket, cfg.src_prefix, cfg.max_list, exclude=cfg.exclude_prefixes
+    )
+    if not probe.ok:
         print("ERRO: censo falhou - ver trilha.")
         return EXIT_ERROR
-    if census.truncated:
+    if probe.truncated:
         print(
             f"BLOQUEADO - censo cortado em --max-list {cfg.max_list}; "
             "rode de novo com --max-list maior antes de copiar."
@@ -923,78 +1025,85 @@ def cmd_copy(args: argparse.Namespace) -> int:
         + (" [DRY-RUN]" if cfg.dry_run else "")
     )
     ok = skip = fail = 0
-    # Re-list with keys to copy (census only kept archived keys; list again).
-    items: list[tuple[str, str, int]] = []
-    token: str | None = None
-    while True:
-        params: dict[str, object] = {
-            "Bucket": cfg.src_bucket,
-            "Prefix": cfg.src_prefix,
-            "MaxKeys": 1000,
-        }
-        if token:
-            params["ContinuationToken"] = token
-        page = s3.list_objects_v2(**params)  # type: ignore[arg-type]
-        for obj in page.get("Contents", []) or []:
-            if obj is None:
-                continue
-            key = str(obj.get("Key", ""))
-            cls = str(obj.get("StorageClass") or "FOLDER_MARKER")
-            if key.endswith("/") or cls == "FOLDER_MARKER":
-                logger.log(
-                    "INFO",
-                    "copy",
-                    "s3:CopyObject",
-                    f"s3://{cfg.src_bucket}/{key}",
-                    "skip",
-                    extra={"reason": "folder marker"},
-                )
-                skip += 1
-                continue
-            items.append((key, cls, int(obj.get("Size", 0) or 0)))
-            if len(items) >= cfg.max_list:
-                break
-        if len(items) >= cfg.max_list:
-            break
-        token = page.get("NextContinuationToken")
-        if not token:
-            break
+    processed = 0
 
     def record(
         key: str, outcome: str, code: str | None, msg: str | None, duration: int, reason: str
     ) -> None:
-        nonlocal ok, skip, fail
+        nonlocal ok, skip, fail, processed
         ok, fail, skip = _record_copy(
             logger, cfg, key, outcome, code, msg, duration, reason, ok, fail, skip
         )
+        processed += 1
+        if processed % 50 == 0:
+            print(f"  ... copiados={ok} pulados={skip} falhas={fail}")
 
-    if cfg.dry_run:
-        for key, cls, _size in items:
-            logger.log(
-                "INFO",
-                "copy",
-                "s3:CopyObject",
-                f"s3://{cfg.src_bucket}/{key}",
-                "dry_run",
-                extra={"storage_class": cfg.dest_storage_class, "src_class": cls},
-            )
-        ok = len(items)
-    elif workers == 1:
-        for done_n, (key, cls, size) in enumerate(items, 1):
-            outcome, code, msg, duration, reason = _copy_one(s3, cfg, key, cls, size)
-            record(key, outcome, code, msg, duration, reason)
-            if done_n % 50 == 0:
-                print(f"  ... copiados={ok} pulados={skip} falhas={fail}")
-    else:
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="copy") as ex:
-            fut_to_key = {
-                ex.submit(_copy_one, s3, cfg, key, cls, size): key for key, cls, size in items
-            }
-            for done_n, fut in enumerate(as_completed(fut_to_key), 1):
-                outcome, code, msg, duration, reason = fut.result()
-                record(fut_to_key[fut], outcome, code, msg, duration, reason)
-                if done_n % 50 == 0:
-                    print(f"  ... copiados={ok} pulados={skip} falhas={fail}")
+    def record_marker(key: str) -> None:
+        nonlocal skip
+        logger.log(
+            "INFO",
+            "copy",
+            "s3:CopyObject",
+            f"s3://{cfg.src_bucket}/{key}",
+            "skip",
+            extra={"reason": "folder marker"},
+        )
+        skip += 1
+
+    try:
+        if cfg.dry_run:
+            for page in iter_object_pages(
+                s3, cfg.src_bucket, cfg.src_prefix, cfg.max_list, cfg.exclude_prefixes
+            ):
+                for obj in page.objects:
+                    if obj.key.endswith("/") or obj.storage_class == FOLDER_MARKER:
+                        record_marker(obj.key)
+                        continue
+                    logger.log(
+                        "INFO",
+                        "copy",
+                        "s3:CopyObject",
+                        f"s3://{cfg.src_bucket}/{obj.key}",
+                        "dry_run",
+                        extra={
+                            "storage_class": cfg.dest_storage_class,
+                            "src_class": obj.storage_class,
+                        },
+                    )
+                    ok += 1
+        elif workers == 1:
+            for page in iter_object_pages(
+                s3, cfg.src_bucket, cfg.src_prefix, cfg.max_list, cfg.exclude_prefixes
+            ):
+                for obj in page.objects:
+                    if obj.key.endswith("/") or obj.storage_class == FOLDER_MARKER:
+                        record_marker(obj.key)
+                        continue
+                    outcome, code, msg, duration, reason = _copy_one(
+                        s3, cfg, obj.key, obj.storage_class, obj.size
+                    )
+                    record(obj.key, outcome, code, msg, duration, reason)
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="copy") as ex:
+                for page in iter_object_pages(
+                    s3, cfg.src_bucket, cfg.src_prefix, cfg.max_list, cfg.exclude_prefixes
+                ):
+                    futures: dict[object, str] = {}
+                    for obj in page.objects:
+                        if obj.key.endswith("/") or obj.storage_class == FOLDER_MARKER:
+                            record_marker(obj.key)
+                            continue
+                        fut = ex.submit(_copy_one, s3, cfg, obj.key, obj.storage_class, obj.size)
+                        futures[fut] = obj.key
+                    for fut in as_completed(futures):
+                        outcome, code, msg, duration, reason = fut.result()
+                        record(futures[fut], outcome, code, msg, duration, reason)
+    except S3ListError as exc:
+        logger.log(
+            "ERROR", "copy", "s3:ListObjectsV2", cfg.src_uri(), "fail", exc.code, exc.message
+        )
+        print(f"ERRO: listagem falhou durante o copy ({exc.code}) - ver trilha.")
+        fail += 1
     print(f"\nCOPY: copiados={ok} pulados={skip} falhas={fail}")
     path = write_report(
         cfg.report_dir,
@@ -1278,30 +1387,37 @@ def cmd_download(args: argparse.Namespace) -> int:
     skip_head = bool(getattr(args, "skip_head", False))
     head_extra: dict[str, bool] = {"head_skipped": True} if skip_head else {}
 
-    def matches(key: str) -> bool:
-        rel_key = key[len(cfg.dst_prefix) :] if key.startswith(cfg.dst_prefix) else key
-        if root_only and "/" not in rel_key:
-            return True
-        if not prefix_filters:
-            return not root_only
+    def relative(key: str) -> str:
+        return key[len(cfg.dst_prefix) :] if key.startswith(cfg.dst_prefix) else key
+
+    # Broadest filter wins: matching is plain prefix-based, so a nested filter
+    # adds nothing and would only duplicate downloads.
+    normalized: list[str] = []
+    for prefix in sorted(set(prefix_filters), key=len):
+        if any(prefix.startswith(kept) for kept in normalized):
+            continue
+        normalized.append(prefix)
+    prefix_filters = normalized
+
+    def under_filters(key: str) -> bool:
         return any(key.startswith(prefix) for prefix in prefix_filters)
 
-    targets: list[str] = []
-    if specific:
-        targets = specific
-        print(f"Chaves especificas: {len(targets)}")
-    else:
-        scopes: list[str] = []
-        if root_only or not prefix_filters:
-            scopes.append(str(cfg.dst_prefix))
-        for prefix in prefix_filters:
-            if prefix not in scopes:
-                scopes.append(prefix)
-        print(f"Listando s3://{cfg.dst_bucket}/{cfg.dst_prefix} ...", flush=True)
-        seen: set[str] = set()
-        truncated = False
-        for scope_index, scope in enumerate(scopes):
-            token = None
+    scopes: list[tuple[str, Callable[[str], bool]]] = []
+    if root_only:
+        # Direct children only, excluding what the explicit filters cover.
+        scopes.append(
+            (str(cfg.dst_prefix), lambda key: "/" not in relative(key) and not under_filters(key))
+        )
+    elif not prefix_filters:
+        scopes.append((str(cfg.dst_prefix), lambda key: True))
+    for prefix in prefix_filters:
+        scopes.append((prefix, lambda key, p=prefix: key.startswith(p)))
+
+    def matched_keys(max_items: int, sink: dict[str, object]) -> Iterator[str]:
+        """Yield matching keys lazily; the listing is never buffered."""
+        matched = 0
+        for scope, predicate in scopes:
+            token: str | None = None
             while True:
                 params: dict[str, object] = {
                     "Bucket": cfg.dst_bucket,
@@ -1310,56 +1426,68 @@ def cmd_download(args: argparse.Namespace) -> int:
                 }
                 if token:
                     params["ContinuationToken"] = token
-                page = s3.list_objects_v2(**params)  # type: ignore[arg-type]
-                contents = [obj for obj in (page.get("Contents") or []) if obj is not None]
-                for index, obj in enumerate(contents):
-                    key = str(obj.get("Key", ""))
-                    if key.endswith("/") or key in seen or not matches(key):
+                try:
+                    page = s3.list_objects_v2(**params)  # type: ignore[arg-type]
+                except Exception as exc:
+                    code, msg = split_aws_error(exc)
+                    sink["error_code"] = code
+                    sink["error_msg"] = msg
+                    return
+                for obj in page.get("Contents") or []:
+                    if obj is None:
                         continue
-                    seen.add(key)
-                    targets.append(key)
-                    if len(targets) >= cfg.max_list:
-                        more_in_page = any(
-                            not str(rest.get("Key", "")).endswith("/")
-                            and str(rest.get("Key", "")) not in seen
-                            and matches(str(rest.get("Key", "")))
-                            for rest in contents[index + 1 :]
-                        )
-                        truncated = (
-                            more_in_page
-                            or bool(page.get("NextContinuationToken"))
-                            or scope_index + 1 < len(scopes)
-                        )
-                        break
-                if len(targets) >= cfg.max_list:
-                    break
+                    key = str(obj.get("Key", ""))
+                    if key.endswith("/") or not predicate(key):
+                        continue
+                    matched += 1
+                    if max_items and matched > max_items:
+                        sink["overflow"] = True
+                        return
+                    yield key
                 token = page.get("NextContinuationToken")
                 if not token:
                     break
-            if len(targets) >= cfg.max_list:
-                break
-        if truncated:
-            print(
-                f"BLOQUEADO - listagem cortada em --max-list={cfg.max_list}; "
-                "reduza a selecao ou aumente --max-list.",
-                flush=True,
-            )
-            return EXIT_BLOCKED
-        if prefix_filters or root_only:
-            print(f"Escopo: {len(scopes)} -> {len(targets)} alvo(s)", flush=True)
-    print(f"Alvos: {len(targets)}", flush=True)
-    if not targets:
-        print("Nada a baixar (nenhuma chave encontrada).")
-        return EXIT_BLOCKED
 
-    if not cfg.dry_run:
-        dest_root.mkdir(parents=True, exist_ok=True)
+    list_state: dict[str, object] = {}
+    if specific:
+        targets: Iterator[str] = iter(specific)
+        print(f"Chaves especificas: {len(specific)}")
+    else:
+        print(f"Listando s3://{cfg.dst_bucket}/{cfg.dst_prefix} ...", flush=True)
+        if cfg.max_list:
+            # Probe first: never deliver a subset when the cap is hit.
+            probe: dict[str, object] = {}
+            for _ in matched_keys(cfg.max_list, probe):
+                pass
+            if probe.get("error_code"):
+                logger.log(
+                    "ERROR",
+                    "download",
+                    "s3:ListObjectsV2",
+                    cfg.dst_uri(),
+                    "fail",
+                    str(probe["error_code"]),
+                    str(probe.get("error_msg", "")),
+                )
+                print(f"ERRO: listagem falhou ({probe['error_code']}) - ver trilha.")
+                return EXIT_ERROR
+            if probe.get("overflow"):
+                print(
+                    f"BLOQUEADO - listagem cortada em --max-list={cfg.max_list}; "
+                    "reduza a selecao ou aumente --max-list.",
+                    flush=True,
+                )
+                return EXIT_BLOCKED
+        if prefix_filters or root_only:
+            print(f"Escopo: {len(scopes)} -> streaming", flush=True)
+        targets = matched_keys(cfg.max_list, list_state)
+
     ok = skip = fail = 0
     total_bytes = 0
-    progress_every = 1 if len(targets) <= 100 else 50
 
     def emit_progress() -> None:
-        if (ok + skip + fail) % progress_every == 0:
+        done = ok + skip + fail
+        if done <= 100 or done % 50 == 0:
             print(f"DOWNLOAD: baixados={ok} pulados={skip} falhas={fail}", flush=True)
 
     for key in targets:
@@ -1468,6 +1596,21 @@ def cmd_download(args: argparse.Namespace) -> int:
             ok += 1
             total_bytes += size
         emit_progress()
+    if list_state.get("error_code"):
+        logger.log(
+            "ERROR",
+            "download",
+            "s3:ListObjectsV2",
+            cfg.dst_uri(),
+            "fail",
+            str(list_state["error_code"]),
+            str(list_state.get("error_msg", "")),
+        )
+        print(
+            f"ERRO: listagem falhou durante o download ({list_state['error_code']}) - ver trilha."
+        )
+        fail += 1
+    overflow = bool(list_state.get("overflow"))
     print(
         f"\nDOWNLOAD: baixados={ok} pulados={skip} falhas={fail} "
         f"({total_bytes / 1e9:.2f} GB) -> {dest_root}",
@@ -1476,6 +1619,13 @@ def cmd_download(args: argparse.Namespace) -> int:
     if fail:
         verdict = f"Falhas - ver trilha. Destino parcial em {dest_root}."
         code_out = EXIT_ERROR
+    elif overflow:
+        verdict = (
+            "BLOQUEADO - a listagem cresceu durante o download e passou de "
+            f"--max-list={cfg.max_list}; parte dos arquivos pode ter ficado de fora. "
+            "Rode de novo com --max-list maior (ou 0)."
+        )
+        code_out = EXIT_BLOCKED
     elif ok == 0:
         verdict = "Nada baixado - tudo arquivado ou inexistente. Rode `verify` e `copy` antes."
         code_out = EXIT_BLOCKED
