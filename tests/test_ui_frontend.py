@@ -152,6 +152,16 @@ def test_admin_panel_supports_profile_and_batch_targets() -> None:
     assert "até 60h" in html
 
 
+def test_admin_default_mode_is_one_button_with_advanced_toggle() -> None:
+    html = _html()
+    assert 'id="admin-mode-default"' in html
+    assert 'id="admin-mode-advanced"' in html
+    assert 'id="admin-advanced" hidden' in html
+    assert 'id="admin-start"' in html
+    assert 'applyAdminMode("default")' in html
+    assert 'runAdminCommand("auto")' in html
+
+
 def test_theme_toggle_is_local_and_persistent() -> None:
     html = _html()
     assert 'id="theme-toggle"' in html

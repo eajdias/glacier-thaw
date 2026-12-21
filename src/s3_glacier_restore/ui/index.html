@@ -314,6 +314,12 @@
   .subhead h3 { margin: 0; font: 600 13px/1.3 var(--font-display); }
   .subhead .hint { margin: 0; }
 
+  .mode-switch { display: inline-flex; margin: 0 0 18px; border: 1px solid var(--line-strong); border-radius: var(--radius); overflow: hidden; }
+  .mode-switch button { min-height: 30px; padding: 0 16px; border: 0; border-radius: 0; background: var(--surface); color: var(--ink-soft); font-weight: 600; }
+  .mode-switch button + button { border-left: 1px solid var(--line-strong); }
+  .mode-switch button[aria-pressed="true"] { background: var(--ink); color: var(--on-ink); }
+  #admin-start { min-height: 40px; padding: 0 22px; }
+
   .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
   .card {
     display: flex;
@@ -532,6 +538,10 @@
       <h2>Painel administrativo</h2>
       <p class="lede">Os comandos usam o perfil AWS local e rodam em segundo plano. Este modo não baixa arquivos.</p>
     </div>
+    <div class="mode-switch" role="group" aria-label="Modo do painel">
+      <button type="button" id="admin-mode-default" aria-pressed="true">Padrão</button>
+      <button type="button" id="admin-mode-advanced" aria-pressed="false">Avançado</button>
+    </div>
     <div class="fields">
       <div class="field">
         <label for="admin-src">Origem (URI S3)</label>
@@ -542,58 +552,64 @@
         <input type="text" id="admin-dst" autocomplete="off" spellcheck="false" placeholder="s3://bucket-destino/1234-5678-90/">
       </div>
       <div class="field">
-        <label for="admin-label">Etiqueta (opcional)</label>
-        <input type="text" id="admin-label" autocomplete="off" spellcheck="false" placeholder="inferida do prefixo">
-      </div>
-      <div class="field">
         <label for="admin-profile">Perfil AWS</label>
         <input type="text" id="admin-profile" autocomplete="off" spellcheck="false" placeholder="default">
       </div>
     </div>
-    <div class="fields">
-      <div class="field">
-        <label for="admin-batch-targets">Alvos do batch</label>
-        <input type="text" id="admin-batch-targets" autocomplete="off" spellcheck="false" aria-describedby="admin-batch-help" placeholder="1234-5678-90 1234-5678-91">
-      </div>
+    <div class="actions">
+      <button type="button" id="admin-start">Iniciar / Retomar</button>
+      <span class="hint">Restaura do Glacier, copia para o destino e confere. Retoma de onde parou.</span>
     </div>
-    <p id="admin-batch-help" class="hint">Somente para <code>batch</code>: etiquetas ou pares <code>SRC=DST</code> separados por espaço.</p>
-    <div class="fields">
-      <div class="field">
-        <label for="admin-extra">Argumentos extras</label>
-        <input type="text" id="admin-extra" autocomplete="off" aria-describedby="admin-extra-help" placeholder="--tier Bulk --days 14">
-      </div>
-      <div class="field">
-        <label class="check" for="admin-max-list"><input type="checkbox" id="admin-max-list"> Listar até 700000 objetos</label>
-        <label class="check" for="admin-dry-run"><input type="checkbox" id="admin-dry-run"> Simular restore/copy (dry-run)</label>
-      </div>
-    </div>
-    <p id="admin-extra-help" class="hint">Flags adicionais repassadas ao comando. Ex.: <code>--tier Bulk</code> ou <code>--days 14</code>.</p>
-    <div class="subhead">
-      <h3>Comandos</h3>
-      <p class="hint">auto e batch sempre usam <code>--max-list 700000</code>. O <code>auto</code> espera 30 min, checa a cada 1h por até 60h e retoma sem <code>--force</code>.</p>
-    </div>
-    <div id="admin-cards" class="cards" aria-label="Comandos administrativos"></div>
     <p id="admin-run-message" class="status-line" role="status" aria-live="polite"></p>
-    <div class="subhead">
-      <h3>Senha administrativa</h3>
-      <p class="hint">A alteração vale para este computador.</p>
-    </div>
-    <form id="admin-password-form" class="password-form">
+    <div id="admin-advanced" hidden>
       <div class="fields">
         <div class="field">
-          <label for="admin-new-password">Nova senha</label>
-          <input type="password" id="admin-new-password" autocomplete="new-password">
+          <label for="admin-label">Etiqueta (opcional)</label>
+          <input type="text" id="admin-label" autocomplete="off" spellcheck="false" placeholder="inferida do prefixo">
         </div>
         <div class="field">
-          <label for="admin-confirm-password">Confirmar nova senha</label>
-          <input type="password" id="admin-confirm-password" autocomplete="new-password">
+          <label for="admin-batch-targets">Alvos do batch</label>
+          <input type="text" id="admin-batch-targets" autocomplete="off" spellcheck="false" aria-describedby="admin-batch-help" placeholder="1234-5678-90 1234-5678-91">
         </div>
       </div>
-      <div class="actions">
-        <button type="submit" id="admin-change-password">Alterar senha</button>
+      <p id="admin-batch-help" class="hint">Somente para <code>batch</code>: etiquetas ou pares <code>SRC=DST</code> separados por espaço.</p>
+      <div class="fields">
+        <div class="field">
+          <label for="admin-extra">Argumentos extras</label>
+          <input type="text" id="admin-extra" autocomplete="off" aria-describedby="admin-extra-help" placeholder="--tier Bulk --days 14">
+        </div>
+        <div class="field">
+          <label class="check" for="admin-max-list"><input type="checkbox" id="admin-max-list"> Listar até 700000 objetos</label>
+          <label class="check" for="admin-dry-run"><input type="checkbox" id="admin-dry-run"> Simular restore/copy (dry-run)</label>
+        </div>
       </div>
-    </form>
-    <p id="admin-password-message" class="status-line" role="status" aria-live="polite"></p>
+      <p id="admin-extra-help" class="hint">Flags adicionais repassadas ao comando. Ex.: <code>--tier Bulk</code> ou <code>--days 14</code>.</p>
+      <div class="subhead">
+        <h3>Comandos</h3>
+        <p class="hint">auto e batch sempre usam <code>--max-list 700000</code>. O <code>auto</code> espera 30 min, checa a cada 1h por até 60h e retoma sem <code>--force</code>.</p>
+      </div>
+      <div id="admin-cards" class="cards" aria-label="Comandos administrativos"></div>
+      <div class="subhead">
+        <h3>Senha administrativa</h3>
+        <p class="hint">A alteração vale para este computador.</p>
+      </div>
+      <form id="admin-password-form" class="password-form">
+        <div class="fields">
+          <div class="field">
+            <label for="admin-new-password">Nova senha</label>
+            <input type="password" id="admin-new-password" autocomplete="new-password">
+          </div>
+          <div class="field">
+            <label for="admin-confirm-password">Confirmar nova senha</label>
+            <input type="password" id="admin-confirm-password" autocomplete="new-password">
+          </div>
+        </div>
+        <div class="actions">
+          <button type="submit" id="admin-change-password">Alterar senha</button>
+        </div>
+      </form>
+      <p id="admin-password-message" class="status-line" role="status" aria-live="polite"></p>
+    </div>
     <div class="actions">
       <button type="button" class="secondary" id="admin-exit">Voltar ao início</button>
     </div>
@@ -781,6 +797,17 @@ function toggleTheme() {
   applyTheme(next);
 }
 
+function applyAdminMode(mode) {
+  const advanced = mode === "advanced";
+  $("admin-advanced").hidden = !advanced;
+  $("admin-mode-default").setAttribute("aria-pressed", String(!advanced));
+  $("admin-mode-advanced").setAttribute("aria-pressed", String(advanced));
+}
+
+function setAdminMode(mode) {
+  applyAdminMode(mode);
+}
+
 function show(id) {
   document.querySelectorAll("main > section").forEach((section) => {
     section.hidden = section.id !== id;
@@ -876,6 +903,11 @@ function renderAdminCards() {
   });
 }
 
+function setAdminBusy(busy) {
+  $("admin-start").disabled = busy;
+  document.querySelectorAll("#admin-cards .card").forEach((card) => { card.disabled = busy; });
+}
+
 async function runAdminCommand(command) {
   setStatus("admin-run-message", "Executando...");
   const src = $("admin-src").value.trim();
@@ -915,6 +947,7 @@ async function runAdminCommand(command) {
     state.consumer = "admin";
     state.runId = result.run_id;
     state.pollDelay = 1000;
+    setAdminBusy(true);
     $("client-progress-block").hidden = true;
     $("progress-back").hidden = true;
     $("cancel-run").hidden = false;
@@ -1129,7 +1162,7 @@ async function startDownload() {
       region: state.region,
       prefixes: state.selected,
       dest: $("dest-path").value,
-      max_list: 700000,
+      max_list: 0,
       required_bytes: state.totalBytes
     });
     credentialInput.value = "";
@@ -1175,6 +1208,7 @@ async function poll(runId) {
       return;
     }
     if (state.consumer === "admin") {
+      setAdminBusy(false);
       const cancelled = data.status === "cancelled";
       const succeeded = data.exit_code === 0 && !cancelled;
       $("cancel-run").hidden = true;
@@ -1229,6 +1263,10 @@ function bind() {
     });
   }
   applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light");
+  applyAdminMode("default");
+  $("admin-mode-default").addEventListener("click", () => setAdminMode("default"));
+  $("admin-mode-advanced").addEventListener("click", () => setAdminMode("advanced"));
+  $("admin-start").addEventListener("click", () => runAdminCommand("auto"));
   $("choose-admin").addEventListener("click", () => show("admin-login"));
   $("choose-client").addEventListener("click", () => show("client-credentials"));
   $("admin-back-mode").addEventListener("click", () => { resetAdminPasswordForm(); state.adminToken = ""; show("mode"); });

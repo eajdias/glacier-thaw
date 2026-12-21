@@ -19,7 +19,7 @@ from ..locations import infer_label, parse_s3_location
 _RUNS: dict[str, dict[str, object]] = {}
 _LOCK = threading.RLock()
 _CHILD_TIMEOUT_SECONDS = 300.0
-_LIST_TIMEOUT_SECONDS = 900.0
+_LIST_TIMEOUT_SECONDS = 3600.0
 _MAX_FINISHED_RUNS = 50
 _ADMIN_COMMANDS = frozenset(
     {"perms", "plan", "restore", "status", "copy", "verify", "parity", "auto", "batch"}
@@ -128,7 +128,7 @@ def list_prefixes(block: str, dst: str, label: str = "") -> dict[str, object]:
             "--label",
             run_label,
             "--max-list",
-            "700000",
+            "0",
         ],
         timeout=_LIST_TIMEOUT_SECONDS,
     )
@@ -241,7 +241,7 @@ def start_download(
     region: str,
     prefixes: list[str],
     dest: str,
-    max_list: int = 700000,
+    max_list: int = 0,
     appdata_dir: Path | None = None,
 ) -> str:
     appdata = appdata_dir or _default_appdata()

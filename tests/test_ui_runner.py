@@ -224,7 +224,7 @@ def test_start_download_spawns_without_credentials_in_argv(
     parsed = build_parser().parse_args(cmd[2:])
     assert parsed.cmd == "download"
     assert parsed.dest == str(tmp_path / "out")
-    assert cmd[cmd.index("--max-list") + 1] == "700000"
+    assert cmd[cmd.index("--max-list") + 1] == "0"
     assert cmd[cmd.index("--label") + 1] == SERIAL
     assert cmd[cmd.index("--root") + 1] == f"{SERIAL}/"
     assert run_id in cmd
