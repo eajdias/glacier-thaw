@@ -20,6 +20,7 @@ from s3_glacier_restore.cli import (
     cmd_copy,
     cmd_download,
     cmd_restore,
+    cmd_status,
     local_path_for,
     main,
     resolve_locations,
@@ -772,3 +773,169 @@ def test_download_rejects_path_traversal(monkeypatch: pytest.MonkeyPatch, tmp_pa
         json.loads(line) for path in logs for line in path.read_text(encoding="utf-8").splitlines()
     ]
     assert any(event.get("error_code") == "LocalPathError" for event in events)
+
+
+class _StreamingS3:
+    def __init__(self, pages: list[list[dict]]) -> None:
+        self.pages = pages
+        self.events: list[tuple[str, str | None]] = []
+
+    def list_objects_v2(self, **kwargs: object) -> dict:
+        token = kwargs.get("ContinuationToken")
+        index = int(token) if token is not None else 0
+        self.events.append(("list", None if token is None else str(token)))
+        page: dict[str, object] = {"Contents": self.pages[index]}
+        if index + 1 < len(self.pages):
+            page["NextContinuationToken"] = str(index + 1)
+        return page
+
+    def restore_object(self, **kwargs: object) -> dict:
+        self.events.append(("restore", str(kwargs["Key"])))
+        return {}
+
+
+def _stub_stream_setup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, s3: object, max_list: int = 10
+) -> None:
+    cfg = RestoreConfig(
+        serial="job",
+        profile="env",
+        src_bucket="src-test",
+        dst_bucket="dst-test",
+        max_list=max_list,
+        log_dir=tmp_path / "logs",
+        report_dir=tmp_path / "reports",
+    )
+    logger = AuditLogger(
+        tmp_path / "logs", cfg.run_id, cfg.serial, cfg.profile, account="1", actor="arn:test"
+    )
+    monkeypatch.setattr("s3_glacier_restore.cli._setup", lambda _args: (cfg, logger, s3))
+
+
+def test_restore_processes_each_page_before_listing_the_next(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    s3 = _StreamingS3(
+        [
+            [{"Key": "s/a", "Size": 1, "StorageClass": "DEEP_ARCHIVE"}],
+            [{"Key": "s/b", "Size": 1, "StorageClass": "DEEP_ARCHIVE"}],
+            [{"Key": "s/c", "Size": 1, "StorageClass": "DEEP_ARCHIVE"}],
+        ]
+    )
+    _stub_stream_setup(monkeypatch, tmp_path, s3)
+    args = argparse.Namespace(cmd="restore", workers=1, dry_run=False)
+
+    assert cmd_restore(args) == EXIT_OK
+    # Three probe listings, then the mutation interleaved page by page.
+    assert s3.events[3:] == [
+        ("list", None),
+        ("restore", "s/a"),
+        ("list", "1"),
+        ("restore", "s/b"),
+        ("list", "2"),
+        ("restore", "s/c"),
+    ]
+
+
+class _StatusS3:
+    def list_objects_v2(self, **kwargs: object) -> dict:
+        return {
+            "Contents": [
+                {"Key": f"s/{i}", "Size": 1, "StorageClass": "DEEP_ARCHIVE"} for i in range(3)
+            ]
+        }
+
+    def head_object(self, **kwargs: object) -> dict:
+        return {"Restore": 'ongoing-request="false"'}
+
+
+def test_status_blocks_truncated_census(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _stub_stream_setup(monkeypatch, tmp_path, _StatusS3(), max_list=2)
+    args = argparse.Namespace(cmd="status", workers=1)
+
+    assert cmd_status(args) == EXIT_BLOCKED
+    assert "INCONCLUSIVO" in capsys.readouterr().out
+
+
+class _PaginatedDownloadS3:
+    def __init__(self, pages: list[list[dict]]) -> None:
+        self.pages = pages
+        self.events: list[tuple[str, str]] = []
+
+    def list_objects_v2(self, **kwargs: object) -> dict:
+        token = kwargs.get("ContinuationToken")
+        index = int(token) if token is not None else 0
+        self.events.append(("list", str(index)))
+        page: dict[str, object] = {"Contents": self.pages[index]}
+        if index + 1 < len(self.pages):
+            page["NextContinuationToken"] = str(index + 1)
+        return page
+
+    def head_object(self, **kwargs: object) -> dict:
+        return {"StorageClass": "STANDARD"}
+
+    def download_file(self, bucket: str, key: str, path: str) -> None:
+        self.events.append(("download", key))
+        Path(path).write_bytes(b"x")
+
+
+def _object_page(*keys: str) -> list[dict]:
+    return [{"Key": key, "Size": 1, "StorageClass": "STANDARD"} for key in keys]
+
+
+def test_download_processes_each_page_before_listing_the_next(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    s3 = _PaginatedDownloadS3(
+        [
+            _object_page("1234-5678-90/a"),
+            _object_page("1234-5678-90/b"),
+            _object_page("1234-5678-90/c"),
+        ]
+    )
+    args = _download_args(tmp_path, max_list=10)
+    _stub_download_setup(monkeypatch, tmp_path, s3, args)  # type: ignore[arg-type]
+
+    assert cmd_download(args) == EXIT_OK
+    # Probe lists all pages first, then the download interleaves page by page.
+    assert s3.events[3:] == [
+        ("list", "0"),
+        ("download", "1234-5678-90/a"),
+        ("list", "1"),
+        ("download", "1234-5678-90/b"),
+        ("list", "2"),
+        ("download", "1234-5678-90/c"),
+    ]
+
+
+def test_download_zero_max_list_streams_without_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    s3 = _PaginatedDownloadS3([_object_page("1234-5678-90/a"), _object_page("1234-5678-90/b")])
+    args = _download_args(tmp_path, max_list=0)
+    _stub_download_setup(monkeypatch, tmp_path, s3, args)  # type: ignore[arg-type]
+
+    assert cmd_download(args) == EXIT_OK
+    assert s3.events == [
+        ("list", "0"),
+        ("download", "1234-5678-90/a"),
+        ("list", "1"),
+        ("download", "1234-5678-90/b"),
+    ]
+
+
+def test_download_nested_prefix_filters_do_not_duplicate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    s3 = _DownloadS3()
+    args = _download_args(tmp_path, prefix=["Images/", "Images/sub/"])
+    _stub_download_setup(monkeypatch, tmp_path, s3, args)
+    _head_spy(monkeypatch, [])
+
+    assert cmd_download(args) == EXIT_OK
+    assert s3.downloaded == [
+        "1234-5678-90/Images/a.png",
+        "1234-5678-90/Images/sub/b.png",
+    ]

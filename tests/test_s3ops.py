@@ -6,6 +6,7 @@ from s3_glacier_restore.s3ops import (
     dst_key_for,
     is_archived,
     is_downloadable,
+    iter_object_pages,
     normalize_class,
     parse_restore_header,
     run_census,
@@ -98,7 +99,7 @@ def test_census_groups_and_collects_archived() -> None:
         "FOLDER_MARKER": 1,
         "GLACIER_IR": 1,
     }
-    assert [o.key for o in census.archived] == ["1/b.png"]
+    assert census.archived == 1
 
 
 def test_census_respects_max_items() -> None:
@@ -133,3 +134,43 @@ def test_census_records_error() -> None:
     assert not census.ok
     assert census.error_code == "AccessDenied"
     assert census.scanned == 0
+
+
+def _page(*keys: str) -> dict:
+    return {"Contents": [{"Key": key, "Size": 1, "StorageClass": "STANDARD"} for key in keys]}
+
+
+def test_iter_object_pages_is_lazy() -> None:
+    s3 = FakeS3([_page("1/a"), _page("1/b"), _page("1/c")])
+    pages = iter_object_pages(s3, "bkt", "1/")
+
+    assert s3.calls == 0  # nothing listed before the first next()
+    first = next(pages)
+    assert [o.key for o in first.objects] == ["1/a"]
+    assert s3.calls == 1
+    second = next(pages)
+    assert [o.key for o in second.objects] == ["1/b"]
+    assert s3.calls == 2
+
+
+def test_iter_object_pages_caps_and_flags_truncation() -> None:
+    s3 = FakeS3([_page("1/a", "1/b"), _page("1/c", "1/d")])
+    pages = list(iter_object_pages(s3, "bkt", "1/", 3))
+    keys = [o.key for page in pages for o in page.objects]
+    assert keys == ["1/a", "1/b", "1/c"]
+    assert pages[-1].truncated
+
+
+def test_iter_object_pages_excludes_prefixes() -> None:
+    s3 = FakeS3([_page("1/keep.txt", "1/drop/a.txt")])
+    keys = [
+        o.key for page in iter_object_pages(s3, "bkt", "1/", 0, ("1/drop/",)) for o in page.objects
+    ]
+    assert keys == ["1/keep.txt"]
+
+
+def test_census_zero_means_no_cap() -> None:
+    s3 = FakeS3([_page(*[f"1/{i}" for i in range(5)])])
+    census = run_census(s3, "bkt", "1/", 0)
+    assert census.scanned == 5
+    assert not census.truncated

@@ -45,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     listing = sub.add_parser("list-prefixes")
     _location(listing)
-    listing.add_argument("--max-list", type=int, default=700000)
+    listing.add_argument("--max-list", type=int, default=0)
 
     heads = sub.add_parser("sample-heads")
     _location(heads)
@@ -56,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     _location(download)
     download.add_argument("--region", default="")
     download.add_argument("--profile", default="env")
-    download.add_argument("--max-list", type=int, default=700000)
+    download.add_argument("--max-list", type=int, default=0)
     download.add_argument("--log-dir", default="logs")
     download.add_argument("--report-dir", default="reports")
     download.add_argument("--dest", required=True)

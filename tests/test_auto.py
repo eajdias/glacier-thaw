@@ -6,8 +6,11 @@ from s3_glacier_restore.auto import (
     AutoCommands,
     AutoOptions,
     AutoState,
+    _child_label,
+    _discover_children,
     run_auto,
     run_batch,
+    run_split,
 )
 from s3_glacier_restore.cli import EXIT_BLOCKED
 from s3_glacier_restore.s3ops import S3ObjectRef, StatusCounts, collect_status
@@ -68,6 +71,7 @@ def _options(
         wait_seconds=wait_seconds,
         poll_seconds=poll_seconds,
         max_polls=max_polls,
+        split=False,
     )
 
 
@@ -249,6 +253,12 @@ def test_parser_defaults_match_auto_options() -> None:
     assert auto_args.workers == batch_args.workers == 20
     assert auto_args.wait_seconds == AutoOptions.wait_seconds == 1800
     assert auto_args.max_polls == AutoOptions.max_polls == 60
+    assert auto_args.split is True
+    assert auto_args.split_max_objects == AutoOptions.split_max_objects == 250000
+    assert auto_args.split_depth == AutoOptions.split_depth == 4
+    assert auto_args.max_parallel == AutoOptions.max_parallel == 2
+    no_split = build_parser().parse_args(["auto", "--serial", "1234-5678-90", "--no-split"])
+    assert no_split.split is False
     assert restore_args.max_list == 20000  # standalone commands keep their own default
 
 
@@ -410,3 +420,154 @@ def test_batch_requires_valid_serials(tmp_path) -> None:
 
     with pytest.raises(ValueError):
         run_batch(["etiqueta/invalida"], _options(tmp_path), runner=lambda o, **k: 0)
+
+
+class _SplitS3:
+    """Minimal listing fake for split discovery/probing (no pagination)."""
+
+    def __init__(
+        self,
+        pages: dict[str, list[str]] | None = None,
+        children: dict[str, list[str]] | None = None,
+        direct: dict[str, list[str]] | None = None,
+    ) -> None:
+        self.pages = pages or {}
+        self.children = children or {}
+        self.direct = direct or {}
+
+    def list_objects_v2(self, **kwargs: object) -> dict:
+        prefix = str(kwargs["Prefix"])
+        if kwargs.get("Delimiter"):
+            return {
+                "CommonPrefixes": [{"Prefix": child} for child in self.children.get(prefix, [])],
+                "Contents": [
+                    {"Key": key, "Size": 1, "StorageClass": "DEEP_ARCHIVE"}
+                    for key in self.direct.get(prefix, [])
+                ],
+            }
+        return {
+            "Contents": [
+                {"Key": key, "Size": 1, "StorageClass": "DEEP_ARCHIVE"}
+                for key in self.pages.get(prefix, [])
+            ]
+        }
+
+
+def test_child_label_is_unique_and_bounded() -> None:
+    from s3_glacier_restore.locations import LABEL_RE
+
+    taken: dict[str, str] = {}
+    first = _child_label("base", "a/b", taken)
+    second = _child_label("base", "a-b", taken)  # same slug: must not collide
+    assert first != second
+    assert LABEL_RE.match(first) and LABEL_RE.match(second)
+    long_label = _child_label("base", "x" * 300, taken)
+    assert len(long_label) <= 128
+    assert LABEL_RE.match(long_label)
+
+
+def test_discover_children_reports_direct_objects() -> None:
+    s3 = _SplitS3(
+        children={"base/": ["base/a/", "base/b/"]},
+        direct={"base/": ["base/root.txt"]},
+    )
+    children, has_direct = _discover_children(s3, "src-test", "base/")
+    assert children == ["base/a/", "base/b/"]
+    assert has_direct
+
+    marker_only = _SplitS3(children={"base/": ["base/a/"]}, direct={"base/": ["base/"]})
+    assert _discover_children(marker_only, "src-test", "base/") == (["base/a/"], False)
+
+
+def _split_options(tmp_path, cap: int = 2) -> AutoOptions:
+    from dataclasses import replace
+
+    return replace(
+        _options(tmp_path),
+        serial="base",
+        src_prefix="base/",
+        dst_prefix="base/",
+        split=True,
+        split_max_objects=cap,
+        split_depth=4,
+        max_parallel=1,
+    )
+
+
+def test_run_split_plans_children_root_and_resumes(tmp_path) -> None:
+    opts = _split_options(tmp_path)
+    s3 = _SplitS3(
+        pages={
+            "base/": ["base/root.txt", "base/a/1", "base/b/1"],
+            "base/a/": ["base/a/1"],
+            "base/b/": ["base/b/1"],
+        },
+        children={"base/": ["base/a/", "base/b/"]},
+        direct={"base/": ["base/root.txt"]},
+    )
+    seen: list[AutoOptions] = []
+
+    def runner(target: AutoOptions, **kwargs: object) -> int:
+        seen.append(target)
+        return 0
+
+    assert run_split(opts, s3=s3, runner=runner) == 0
+    by_label = {target.serial: target for target in seen}
+    assert set(by_label) == {"base-root", "base-a", "base-b"}
+    root = by_label["base-root"]
+    assert root.max_list == 0
+    assert root.exclude_prefixes == ("base/a/", "base/b/")
+    assert by_label["base-a"].src_prefix == "base/a/"
+    assert by_label["base-a"].dst_prefix == "base/a/"
+    index = (tmp_path / "handoff" / "base-index.txt").read_text(encoding="utf-8")
+    for label in ("base-root", "base-a", "base-b"):
+        assert label in index
+
+    # Resume: a finished child is neither probed nor executed again.
+    AutoState(serial="base-a", profile="verificar", phase="done", status="done").save(
+        tmp_path / "state" / "base-a-verificar.json"
+    )
+    resumed: list[str] = []
+
+    def resumed_runner(target: AutoOptions, **kwargs: object) -> int:
+        resumed.append(target.serial)
+        return 0
+
+    assert run_split(opts, s3=s3, runner=resumed_runner) == 0
+    assert sorted(resumed) == ["base-b", "base-root"]
+
+
+def test_run_split_flat_prefix_streams_without_cap(tmp_path) -> None:
+    opts = _split_options(tmp_path)
+    s3 = _SplitS3(pages={"base/": ["base/1", "base/2", "base/3"]})
+    seen: list[AutoOptions] = []
+
+    def runner(target: AutoOptions, **kwargs: object) -> int:
+        seen.append(target)
+        return 0
+
+    assert run_split(opts, s3=s3, runner=runner) == 0
+    assert len(seen) == 1
+    assert seen[0].serial == "base"
+    assert seen[0].max_list == 0
+
+
+def test_run_split_recurses_when_a_child_is_still_too_large(tmp_path) -> None:
+    opts = _split_options(tmp_path)
+    s3 = _SplitS3(
+        pages={
+            "base/": ["base/a/1", "base/a/2", "base/a/3"],
+            "base/a/": ["base/a/1", "base/a/2", "base/a/3"],
+            "base/a/x/": ["base/a/x/1"],
+            "base/a/y/": ["base/a/y/1"],
+        },
+        children={"base/": ["base/a/"], "base/a/": ["base/a/x/", "base/a/y/"]},
+    )
+    seen: list[str] = []
+
+    def runner(target: AutoOptions, **kwargs: object) -> int:
+        seen.append(target.serial)
+        return 0
+
+    assert run_split(opts, s3=s3, runner=runner) == 0
+    assert sorted(seen) == ["base-a-x", "base-a-y"]

@@ -7,10 +7,14 @@ Python 3.11+ + boto3, stdlib only at runtime. No secrets in repo.
 
 | I need...              | Read                          |
 | ---------------------- | ----------------------------- |
-| Product vision + usage | `README.md`                   |
+| Product vision + quickstart | `README.md`              |
+| Docs index / reading paths | `docs/README.md`          |
+| Step-by-step usage     | `docs/USO.md`                 |
+| CLI reference          | `docs/COMANDOS.md`            |
 | Commands, gates, gotchas | this file (below)           |
 | Restore runbook        | `docs/RUNBOOK.md`             |
-| Audit log standard     | `README.md` → Audit trail     |
+| Audit log standard     | `docs/ARQUITETURA.md` → Artefatos |
+| Debug / troubleshooting | `docs/DEBUG.md`              |
 | Code layout            | `src/s3_glacier_restore/`          |
 
 ## Commands
@@ -70,6 +74,13 @@ in code, logs, reports or commit — grep for `AKIA|Secret|password` before comm
   flags — a silent 20k cap on a 700k-object serial would hand off an incomplete
   bucket. `write_handoff` must carry `--max-list` into the download command for
   the same reason.
+- **The census streams; never buffer a whole prefix.** `iter_object_pages`
+  yields one page at a time and `Census` keeps counters only (no key list).
+  `auto` probes and splits by subprefix (250k per leaf, 2 in parallel, depth
+  4); root-level objects get their own target via `--exclude-prefix`. `download`
+  streams its scopes too (probe first when capped; 0 = no cap). Do not
+  "fix" a cap by collecting keys again — raise `--max-list` (0 = no cap) or
+  narrow the prefix.
 - **`None` vs `""` in prefixes.** `RestoreConfig` treats `None` as "not
   provided" (legacy `<label>/` default) and `""` as the whole bucket. The
   `__child` commands send explicit `src_prefix`/`dst_prefix` on the namespace
@@ -140,3 +151,5 @@ in code, logs, reports or commit — grep for `AKIA|Secret|password` before comm
   `reports/<serial>-<run_id>.md` (evidence). Read-only runs (`plan`,
   `status`, `verify`, `perms`) also log — audit covers reads too.
 - Never log secret material. Actor = IAM ARN, never key material.
+- `spec-agent/` holds temporary working notes (gitignored). Delete the spec
+  folder as soon as the change is implemented and verified; never commit specs.

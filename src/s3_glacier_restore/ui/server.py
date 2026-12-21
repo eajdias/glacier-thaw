@@ -425,7 +425,7 @@ class UIRequestHandler(BaseHTTPRequestHandler):
                 str(body.get("region", "")),
                 [str(p) for p in cast(list[object], body.get("prefixes", []))],
                 dest,
-                int(body.get("max_list", 700000)),
+                int(body.get("max_list", 0)),
                 self.ui.appdata,
             )
             return HTTPStatus.OK, {"ok": True, "run_id": run_id}

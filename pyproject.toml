@@ -1,6 +1,6 @@
 [project]
 name = "s3-glacier-restore"
-version = "0.1.0"
+version = "1.1.0"
 description = "S3 Glacier restore CLI: perms, plan, restore, status, copy, verify, download, auto and batch orchestration"
 readme = "README.md"
 requires-python = ">=3.11"

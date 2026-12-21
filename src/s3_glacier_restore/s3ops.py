@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -20,6 +20,15 @@ class S3Like(Protocol):
     def restore_object(self, **kwargs: Any) -> dict[str, Any]: ...
     def copy_object(self, **kwargs: Any) -> dict[str, Any]: ...
     def delete_object(self, **kwargs: Any) -> dict[str, Any]: ...
+
+
+class S3ListError(RuntimeError):
+    """A ListObjectsV2 call failed; carries the AWS error code and message."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
 
 
 def normalize_class(raw: str | None) -> str:
@@ -39,27 +48,38 @@ class S3ObjectRef:
 
 
 @dataclass
-class Census:
-    scanned: int = 0
-    bytes_total: int = 0
-    by_class: dict[str, int] = field(default_factory=dict)
-    archived: list[S3ObjectRef] = field(default_factory=list)
-    ok: bool = True
-    error_code: str | None = None
-    error_msg: str | None = None
+class ObjectPage:
+    """One page of a listing plus the cap signal (no full-listing buffering)."""
+
+    objects: list[S3ObjectRef] = field(default_factory=list)
     truncated: bool = False
 
 
-def run_census(
+def _ref_from_summary(obj: dict[str, Any]) -> S3ObjectRef:
+    return S3ObjectRef(
+        key=str(obj.get("Key", "")),
+        size=int(obj.get("Size", 0) or 0),
+        storage_class=normalize_class(obj.get("StorageClass")),
+    )
+
+
+def iter_object_pages(
     s3: S3Like,
     bucket: str,
     prefix: str,
-    max_items: int,
-    on_page: Any = None,
-) -> Census:
-    """List up to max_items keys, grouping by storage class."""
-    census = Census()
+    max_items: int = 0,
+    exclude: tuple[str, ...] = (),
+) -> Iterator[ObjectPage]:
+    """Yield pages of a prefix lazily; memory stays bounded by one page.
+
+    ``max_items=0`` means no cap. ``exclude`` drops keys under those prefixes
+    (used by the split orchestrator to process root-level objects separately).
+    A page is flagged ``truncated`` once the cap is reached (conservative: the
+    caller must treat the listing as partial). Raises ``S3ListError`` when
+    ListObjectsV2 fails.
+    """
     token: str | None = None
+    served = 0
     while True:
         params: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix, "MaxKeys": 1000}
         if token:
@@ -67,30 +87,75 @@ def run_census(
         try:
             page = s3.list_objects_v2(**params)
         except Exception as exc:
-            census.ok = False
-            census.error_code, census.error_msg = split_aws_error(exc)
-            return census
-        for obj in page.get("Contents", []) or []:
-            if obj is None:
-                continue
-            cls = normalize_class(obj.get("StorageClass"))
-            key = str(obj.get("Key", ""))
-            size = int(obj.get("Size", 0) or 0)
-            census.by_class[cls] = census.by_class.get(cls, 0) + 1
-            census.scanned += 1
-            census.bytes_total += size
-            if is_archived(cls):
-                census.archived.append(S3ObjectRef(key=key, size=size, storage_class=cls))
-            if census.scanned >= max_items:
-                census.truncated = True
-                break
-        if on_page is not None:
-            on_page(census.scanned)
-        if census.scanned >= max_items:
-            break
+            code, msg = split_aws_error(exc)
+            raise S3ListError(code, msg) from exc
+        refs = [
+            ref
+            for ref in (
+                _ref_from_summary(obj) for obj in (page.get("Contents") or []) if obj is not None
+            )
+            if not (exclude and any(ref.key.startswith(prefix_) for prefix_ in exclude))
+        ]
+        truncated = False
+        if max_items:
+            remaining = max_items - served
+            if len(refs) >= remaining:
+                refs = refs[:remaining]
+                truncated = True
+        served += len(refs)
+        if refs or truncated:
+            yield ObjectPage(objects=refs, truncated=truncated)
+        if truncated:
+            return
         token = page.get("NextContinuationToken")
         if not token:
-            break
+            return
+
+
+@dataclass
+class Census:
+    """Aggregate counters only - safe for prefixes with millions of keys."""
+
+    scanned: int = 0
+    bytes_total: int = 0
+    by_class: dict[str, int] = field(default_factory=dict)
+    archived: int = 0
+    ok: bool = True
+    error_code: str | None = None
+    error_msg: str | None = None
+    truncated: bool = False
+
+    def add(self, ref: S3ObjectRef) -> None:
+        self.scanned += 1
+        self.bytes_total += ref.size
+        self.by_class[ref.storage_class] = self.by_class.get(ref.storage_class, 0) + 1
+        if is_archived(ref.storage_class):
+            self.archived += 1
+
+
+def run_census(
+    s3: S3Like,
+    bucket: str,
+    prefix: str,
+    max_items: int,
+    on_page: Callable[[int], None] | None = None,
+    exclude: tuple[str, ...] = (),
+) -> Census:
+    """List up to max_items keys, keeping only counters (streaming)."""
+    census = Census()
+    try:
+        for page in iter_object_pages(s3, bucket, prefix, max_items, exclude):
+            for ref in page.objects:
+                census.add(ref)
+            if on_page is not None:
+                on_page(census.scanned)
+            if page.truncated:
+                census.truncated = True
+                break
+    except S3ListError as exc:
+        census.ok = False
+        census.error_code = exc.code
+        census.error_msg = exc.message
     return census
 
 
@@ -148,6 +213,16 @@ class StatusCounts:
             f"nao_solicitados={self.not_requested} falhas={self.failed} de {self.total}"
         )
 
+    def merged(self, other: StatusCounts) -> StatusCounts:
+        """Combine counts from another page/scan (streaming aggregation)."""
+        return StatusCounts(
+            restored=self.restored + other.restored,
+            restoring=self.restoring + other.restoring,
+            not_requested=self.not_requested + other.not_requested,
+            failed=self.failed + other.failed,
+            total=self.total + other.total,
+        )
+
 
 def collect_status(
     s3: S3Like,
@@ -185,6 +260,44 @@ def collect_status(
             for fut in as_completed([ex.submit(head, ref) for ref in refs]):
                 record(*fut.result())
     return counts
+
+
+@dataclass
+class StatusScan:
+    """Result of a streaming status pass over a whole prefix."""
+
+    counts: StatusCounts = field(default_factory=StatusCounts)
+    census: Census = field(default_factory=Census)
+    truncated: bool = False
+    error: tuple[str, str] | None = None
+
+
+def scan_status(
+    s3: S3Like,
+    bucket: str,
+    prefix: str,
+    max_items: int,
+    workers: int = 8,
+    on_result: Callable[[S3ObjectRef, str, str | None, str | None], None] | None = None,
+    exclude: tuple[str, ...] = (),
+) -> StatusScan:
+    """HEAD every archived object page by page; bounded memory."""
+    scan = StatusScan()
+    try:
+        for page in iter_object_pages(s3, bucket, prefix, max_items, exclude):
+            for ref in page.objects:
+                scan.census.add(ref)
+            refs = [ref for ref in page.objects if is_archived(ref.storage_class)]
+            if refs:
+                scan.counts = scan.counts.merged(
+                    collect_status(s3, bucket, refs, workers, on_result)
+                )
+            if page.truncated:
+                scan.truncated = True
+                break
+    except S3ListError as exc:
+        scan.error = (exc.code, exc.message)
+    return scan
 
 
 def dst_key_for(src_key: str, src_prefix: str, dst_prefix: str) -> str:

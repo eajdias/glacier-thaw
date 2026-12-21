@@ -1,5 +1,9 @@
 # Runbook - Restauracao de cliente via CLI
 
+> Mapa da documentação: [`README.md`](README.md) (nesta pasta). Uso rápido:
+> [`USO.md`](USO.md). Diagnóstico: [`DEBUG.md`](DEBUG.md). Referência de flags:
+> [`COMANDOS.md`](COMANDOS.md).
+
 Fluxo: `s3://<SRC_BUCKET>/<PREFIXO>/` → `s3://<DST_BUCKET>/<PREFIXO>/`
 (destino sempre `STANDARD`) → download no cliente.
 
@@ -73,7 +77,8 @@ Só siga quando `status` disser
 `falhas` também bloqueiam o `copy` (mesmo gate do `auto`, seção 10).
 
 Se o censo passar de `--max-list`, `restore` e `copy` bloqueiam (exit 2) em vez
-de processar um subconjunto; suba o `--max-list` e rode de novo.
+de processar um subconjunto; suba o `--max-list` e rode de novo
+(`--max-list 0` = sem teto; a listagem é em streaming).
 
 ## 4. Copiar para o public
 
@@ -194,6 +199,15 @@ O `download` **nunca** é executado. Ao terminar:
   resumo do último `status` em `last_status`);
 - `handoff/<SERIAL>-download.txt` — comando pronto para o operador.
 
+Split automático (default): antes de rodar, o `auto` sonda o prefixo até
+`--split-max-objects` (250000). Se couber, roda um alvo único. Se não,
+descobre os subprefixos imediatos e repete recursivamente (`--split-depth 4`),
+cada folha com checkpoint, log e handoff próprios; objetos soltos na raiz do
+prefixo ganham um alvo próprio com os subprefixos excluídos (nada é omitido).
+Folhas rodam com `--max-parallel 2`. `handoff/<SERIAL>-index.txt` agrega tudo.
+`--no-split` desliga a divisão. O censo em si sempre roda em streaming (memória
+constante), então o tamanho do prefixo não pesa na RAM.
+
 Retomada: rode o mesmo comando após uma interrupção; a retomada usa o campo
 `phase` do checkpoint (`restore`/`wait`/`copy`/`verify`/`handoff`). Se a espera
 do restore esgotar as checagens, o checkpoint fica em `wait` e o próximo `auto`
@@ -250,17 +264,18 @@ SmartScreen. Nunca passe URIs, etiqueta ou credencial de cliente no build.
 ### 11.2 Painel admin (técnico, não baixa nada)
 
 1. Abrir o exe → **Administrador** → senha definida no build (padrão `eajdias`).
-2. Preencher origem e destino (`s3://bucket/prefixo/`) e, se o prefixo for
-   genérico, a etiqueta (quando o prefixo termina no padrão `NNNN-NNNN-NN`,
-   ela é inferida sozinha). O campo **Perfil AWS** escolhe o perfil local
-   (vazio = `default`).
-3. Executar `auto` (cadeia completa) ou `status` → `copy` → `verify` pelos cartões
-   individuais. `restore`/`plan`/`perms` também estão disponíveis.
-4. Para `batch`, preencher **Alvos do batch** com etiquetas separadas por espaço
-   (ou pares `SRC=DST`); origem/destino, quando preenchidos juntos, são a base
-   dos alvos por etiqueta.
+2. No modo **Padrão**: preencher origem e destino (`s3://bucket/prefixo/`) e,
+   se preciso, o perfil AWS; clicar em **Iniciar / Retomar**. É o `auto`
+   completo (restore → espera → status → copy → verify → handoff), com split
+   automático por subprefixo. Clicar de novo retoma dos checkpoints.
+3. O toggle **Avançado** revela etiqueta, alvos do batch, argumentos extras,
+   max-list, dry-run, cartões dos comandos isolados (`plan`, `status`, `copy`,
+   `verify`, `parity`, `perms`, `restore`, `batch`) e a troca de senha.
+4. Para `batch`, preencher **Alvos do batch** com etiquetas separadas por
+   espaço (ou pares `SRC=DST`); origem/destino, quando preenchidos juntos, são a
+   base dos alvos por etiqueta.
 5. Usar o campo "argumentos extras" para ajustes como `--workers 20`,
-   `--log-dir`, `--report-dir` ou `--dry-run`.
+   `--tier Bulk`, `--log-dir`, `--report-dir` ou `--dry-run`.
 6. Para trocar a senha neste computador, usar **Senha administrativa** → nova
    senha → **Alterar senha**. O digest fica em
    `%LOCALAPPDATA%\s3-glacier-restore\admin-auth.json`; apague o arquivo para

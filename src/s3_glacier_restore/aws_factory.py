@@ -8,6 +8,8 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
+from . import __version__
+
 S3Client = Any
 STSClient = Any
 
@@ -15,7 +17,7 @@ _RETRY_CONFIG = Config(
     retries={"max_attempts": 5, "mode": "standard"},
     connect_timeout=10,
     read_timeout=60,
-    user_agent_extra="s3-glacier-restore/0.1.0",
+    user_agent_extra=f"s3-glacier-restore/{__version__}",
 )
 
 
